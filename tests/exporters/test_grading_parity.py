@@ -2,6 +2,7 @@
 
 import json
 import re
+import unicodedata
 from html.parser import HTMLParser
 
 import pytest
@@ -67,3 +68,34 @@ def test_offline_has_usable_choices_and_same_marking_sets(valid_package, tmp_pat
     key = json.loads(re.search(r'id="answer-key">(.*?)</script>', markup).group(1))
     assert sorted(key["2"]["sets"][0]) == ["a", "c"]
     assert key["2"]["aliases"]["a. east, coast"] == "a"
+
+
+@pytest.mark.parametrize("expected, submitted, score", [
+    ("Straße", "STRASSE", 1),
+    ("Σίσυφος", "ΣΊΣΥΦΟΣ", 1),
+    ("ΟΣ", "ος", 1),
+    ("Café", "CAFE\u0301", 1),
+    ("İ", "i\u0307", 1),
+    ("Ꭰ", "ꭰ", 1),
+    ("City Rail", "\u0085City\x1cRail\u0085", 1),
+    ("City Rail", "\ufeffCity Rail", 0),
+    ("City Rail", "\u00a0Ｃｉｔｙ\u2009Rail ", 1),
+    ("Unit", "Unit\ufeff", 0),
+    ("Coast", "Coast!", 0),
+    ("Word", "", 0),
+])
+def test_offline_casefold_data_matches_web_marking(valid_package, tmp_path, expected, submitted, score):
+    package = exercise(valid_package)
+    group = package.question_groups[0]
+    group.type = QuestionType.SENTENCE_COMPLETION
+    group.options = []
+    group.questions[0].answer = expected
+    _, count = _score_submission(package, {"1": submitted})
+    assert count == score
+    markup = export_html(package, tmp_path / "exercise.html").read_text("utf8")
+    folds = json.loads(re.search(r'id="casefold-overrides">(.*?)</script>', markup).group(1))
+    key = json.loads(re.search(r'id="answer-key">(.*?)</script>', markup).group(1))
+    text = " ".join(unicodedata.normalize("NFKC", submitted).split())
+    folded = "".join(folds.get(ch, ch.lower()) for ch in text)
+    assert folded == text.casefold()
+    assert ([folded] in key["1"]["sets"]) == bool(score)

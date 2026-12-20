@@ -3,6 +3,8 @@ from __future__ import annotations
 import html
 import json
 import os
+import sys
+from functools import cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -28,6 +30,16 @@ def export_html(package: ReadingPackage, path: str | Path) -> Path:
         if temporary.exists():
             temporary.unlink()
     return destination
+
+
+@cache
+def _casefold_overrides_json() -> str:
+    """JS lowercasing lacks full case folding. Cache only exceptions per process."""
+    return _safe_json({
+        ch: ch.casefold()
+        for ch in map(chr, range(sys.maxunicode + 1))
+        if ch.casefold() != ch.lower()
+    })
 
 
 def _render(package: ReadingPackage) -> str:
@@ -84,12 +96,19 @@ button {{ padding:.65rem 1rem; margin:.5rem .5rem .5rem 0; cursor:pointer; }}
 <section id="evidence-panel" hidden><h2>Answers and analysis</h2><p id="score"></p><div id="analysis"></div></section>
 <section><h2>Vocabulary</h2><div id="vocabulary"></div></section>
 <script type="application/json" id="answer-key">{_safe_json(answers)}</script>
+<script type="application/json" id="casefold-overrides">{_casefold_overrides_json()}</script>
 <script type="application/json" id="vocabulary-data">{_safe_json(vocabulary)}</script>
 <script>
 const started=Date.now(), timer=document.getElementById('timer');
 setInterval(()=>{{const s=Math.floor((Date.now()-started)/1000);timer.textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}},1000);
 const key=JSON.parse(document.getElementById('answer-key').textContent);
-const norm=v=>String(v??'').normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase();
+const folds=JSON.parse(document.getElementById('casefold-overrides').textContent);
+function norm(value){{
+ // Python str.split also treats U+001C..U+001F as whitespace, but preserves U+FEFF.
+ const text=String(value??'').normalize('NFKC').replace(/[\p{{White_Space}}\u001C-\u001F]+/gu,' ').replace(/^ | $/g,'');
+ // Fold one code point at a time to avoid contextual lowercasing (final sigma).
+ return Array.from(text, ch=>folds[ch]??ch.toLowerCase()).join('');
+}}
 document.getElementById('practice-form').addEventListener('submit',event=>{{
  event.preventDefault(); let correct=0; const rows=[]; const submitted=new FormData(event.currentTarget);
  for(const [number,item] of Object.entries(key)){{
