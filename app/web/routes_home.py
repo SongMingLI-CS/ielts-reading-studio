@@ -35,12 +35,8 @@ def dashboard(
     request: Request,
     service: Annotated[ReadingStudioService, Depends(get_service)],
 ):
-    corpora = service.repository.list_corpora()
-    completed = sum(
-        unit.status == UnitStatus.COMPLETED
-        for corpus in corpora
-        for unit in service.repository.list_units(corpus.id)
-    )
+    library = service.repository.completed_library()
+    attempts = service.repository.list_practice_attempts()
     root = current_novel_root(service.config)
     novel_report_path = root / "reports" / "chapter_detection.json" if root else None
     novel_chapters = 0
@@ -70,24 +66,30 @@ def dashboard(
         request,
         "home.html",
         {
-            "corpora_count": len(corpora),
-            "reading_count": completed,
+            "corpora_count": service.repository.corpus_count(),
+            "reading_count": len(library),
             "novel_chapters": novel_chapters,
             "catalog_size": catalog_size,
-            "next_step": next_step(service),
-            "review": review_workload(service),
+            "next_step": next_step(service, library=library, attempts=attempts),
+            "review": review_workload(service, library=library, attempts=attempts),
         },
     )
 
 
-def next_step(service: ReadingStudioService) -> dict[str, Any]:
+def next_step(
+    service: ReadingStudioService,
+    *,
+    library: list[tuple[Corpus, GenerationUnit]] | None = None,
+    attempts: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """首页只回答一个问题：现在该点哪里。
 
     有草稿就先继续草稿——而且**不能**带 ``?fresh=1``，那会丢掉已经写好的答案；
     没有草稿就推荐第一篇没做过的；全部都做过就重做最近一篇；一篇都没有则引导导入。
     """
 
-    attempts = service.repository.list_practice_attempts()
+    if attempts is None:
+        attempts = service.repository.list_practice_attempts()
     for attempt in attempts:
         if attempt["status"] != "in_progress":
             continue
@@ -95,14 +97,18 @@ def next_step(service: ReadingStudioService) -> dict[str, Any]:
         if card is not None:
             return card
     attempted = {attempt["unit_id"] for attempt in attempts}
-    library = _library(service)
+    if library is None:
+        library = service.repository.completed_library()
+    held = {row["unit_id"] for row in service.repository.list_review_samples("failed")}
+    library = [pair for pair in library if pair[1].id not in held]
     for corpus, unit in library:
         if unit.id not in attempted:
             card = _unit_card(service, corpus, unit, kind="start", cta="开始练习 →")
             if card is not None:
                 return card
+    by_unit = {pair[1].id: pair for pair in library}
     for attempt in attempts:
-        match = next((pair for pair in library if pair[1].id == attempt["unit_id"]), None)
+        match = by_unit.get(attempt["unit_id"])
         if match is not None:
             card = _unit_card(
                 service,
@@ -117,27 +123,20 @@ def next_step(service: ReadingStudioService) -> dict[str, Any]:
     return {"kind": "empty"}
 
 
-def review_workload(service: ReadingStudioService) -> dict[str, int]:
+def review_workload(
+    service: ReadingStudioService,
+    *,
+    library: list[tuple[Corpus, GenerationUnit]] | None = None,
+    attempts: list[dict[str, Any]] | None = None,
+) -> dict[str, int]:
     """今天有什么在等你：错题、生词本、到期复习词。全部来自真实记录。"""
 
-    vocabulary = study_rows(service)
+    vocabulary = study_rows(service, library=library)
     return {
-        "mistakes": len(mistake_items(service)),
+        "mistakes": len(mistake_items(service, attempts=attempts)),
         "words": sum(1 for row in vocabulary if row["status"] == "saved"),
         "due": len(due_rows(vocabulary, dt.datetime.now(dt.UTC))),
     }
-
-
-def _library(service: ReadingStudioService) -> list[tuple[Corpus, GenerationUnit]]:
-    """已完成、可练习的单元，按语料与章节顺序。"""
-
-    held = {row["unit_id"] for row in service.repository.list_review_samples("failed")}
-    return [
-        (corpus, unit)
-        for corpus in service.repository.list_corpora()
-        for unit in service.repository.list_units(corpus.id)
-        if unit.status == UnitStatus.COMPLETED and unit.id not in held
-    ]
 
 
 def _resume_card(

@@ -682,6 +682,38 @@ class Repository:
             ).mappings()
             return [_model(row, GenerationUnit) for row in rows]
 
+    def completed_library(self) -> list[tuple[Corpus, GenerationUnit]]:
+        """Get public completed units in library order with two bounded queries."""
+        with self.database.engine.connect() as connection:
+            books = connection.execute(
+                select(corpora.c.id, corpora.c.payload)
+                .where(corpora.c.id != SYSTEM_CORPUS_ID)
+                .order_by(corpora.c.created_at.desc(), corpora.c.id)
+            ).mappings()
+            by_book = {row["id"]: _model(row, Corpus) for row in books}
+            units = connection.execute(
+                select(generation_units.c.corpus_id, generation_units.c.payload)
+                .where(
+                    generation_units.c.corpus_id != SYSTEM_CORPUS_ID,
+                    generation_units.c.status == UnitStatus.COMPLETED.value,
+                )
+                .order_by(generation_units.c.corpus_id, generation_units.c.ordinal, generation_units.c.id)
+            ).mappings()
+            grouped: dict[str, list[GenerationUnit]] = {}
+            for row in units:
+                grouped.setdefault(row["corpus_id"], []).append(_model(row, GenerationUnit))
+            return [
+                (book, unit)
+                for key, book in by_book.items()
+                for unit in grouped.get(key, ())
+            ]
+
+    def corpus_count(self) -> int:
+        with self.database.engine.connect() as connection:
+            return connection.scalar(
+                select(func.count()).select_from(corpora).where(corpora.c.id != SYSTEM_CORPUS_ID)
+            ) or 0
+
     def completed_ids(self) -> list[str]:
         with self.database.engine.connect() as connection:
             return list(connection.scalars(select(generation_units.c.id).where(

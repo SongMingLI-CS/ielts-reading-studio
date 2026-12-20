@@ -102,62 +102,59 @@ def practice_library_context(
     attempts_by_unit: dict[str, list[dict]] = {}
     for attempt in attempts:
         attempts_by_unit.setdefault(attempt["unit_id"], []).append(attempt)
-    for corpus in service.repository.list_corpora():
-        for unit in service.repository.list_units(corpus.id):
-            if unit.status != UnitStatus.COMPLETED:
-                continue
-            try:
-                package = service.load_package(unit.id)
-            except (FileNotFoundError, ValueError):
-                continue
-            unit_attempts = attempts_by_unit.get(unit.id, [])
-            submitted = [
-                attempt for attempt in unit_attempts if attempt["status"] == "submitted"
-            ]
-            drafts = [
-                attempt for attempt in unit_attempts if attempt["status"] == "in_progress"
-            ]
-            if review_blocks(samples.get(unit.id), package_digest(package)) and not drafts:
-                continue
-            if drafts:
-                package = _attempt_package(service, unit.id, drafts[0])
-            scored = [attempt for attempt in submitted if attempt["total"]]
-            best = (
-                max(
-                    (attempt["score"] / attempt["total"] for attempt in scored),
-                    default=None,
-                )
-                if scored
-                else None
+    for corpus, unit in service.repository.completed_library():
+        try:
+            package = service.load_package(unit.id)
+        except (FileNotFoundError, ValueError):
+            continue
+        unit_attempts = attempts_by_unit.get(unit.id, [])
+        submitted = [
+            attempt for attempt in unit_attempts if attempt["status"] == "submitted"
+        ]
+        drafts = [
+            attempt for attempt in unit_attempts if attempt["status"] == "in_progress"
+        ]
+        if review_blocks(samples.get(unit.id), package_digest(package)) and not drafts:
+            continue
+        if drafts:
+            package = _attempt_package(service, unit.id, drafts[0])
+        scored = [attempt for attempt in submitted if attempt["total"]]
+        best = (
+            max(
+                (attempt["score"] / attempt["total"] for attempt in scored),
+                default=None,
             )
-            latest_draft = drafts[0] if drafts else None
-            progress = (
-                draft_progress(package, latest_draft["payload"]) if latest_draft else None
-            )
-            # 只要还有草稿就算"进行中"，即使这一篇以前提交过：草稿比旧成绩更应该被接着写，
-            # 显示成"重做"会带上 ?fresh=1 并把已经写好的答案清掉。
-            if latest_draft is not None or (unit_attempts and not submitted):
-                item_state = "in_progress"
-            elif submitted:
-                item_state = "submitted"
-            else:
-                item_state = "empty"
-            source_label = re.split(r"\s*[(（]", corpus.name, maxsplit=1)[0].strip()
-            items.append(
-                {
-                    "unit": unit,
-                    "corpus": corpus,
-                    "source_label": source_label or corpus.name,
-                    "package": package,
-                    "attempts": unit_attempts,
-                    "latest_submitted": submitted[0] if submitted else None,
-                    "latest_draft": latest_draft,
-                    "submitted_count": len(submitted),
-                    "best": round(best * 100) if best is not None else None,
-                    "draft": progress,
-                    "state": item_state,
-                }
-            )
+            if scored
+            else None
+        )
+        latest_draft = drafts[0] if drafts else None
+        progress = (
+            draft_progress(package, latest_draft["payload"]) if latest_draft else None
+        )
+        # 只要还有草稿就算"进行中"，即使这一篇以前提交过：草稿比旧成绩更应该被接着写，
+        # 显示成"重做"会带上 ?fresh=1 并把已经写好的答案清掉。
+        if latest_draft is not None or (unit_attempts and not submitted):
+            item_state = "in_progress"
+        elif submitted:
+            item_state = "submitted"
+        else:
+            item_state = "empty"
+        source_label = re.split(r"\s*[(（]", corpus.name, maxsplit=1)[0].strip()
+        items.append(
+            {
+                "unit": unit,
+                "corpus": corpus,
+                "source_label": source_label or corpus.name,
+                "package": package,
+                "attempts": unit_attempts,
+                "latest_submitted": submitted[0] if submitted else None,
+                "latest_draft": latest_draft,
+                "submitted_count": len(submitted),
+                "best": round(best * 100) if best is not None else None,
+                "draft": progress,
+                "state": item_state,
+            }
+        )
 
     needle = (query or "").strip().casefold()
     selected = state if state in PRACTICE_STATES else None
@@ -395,9 +392,11 @@ def review_tab_counts(service: ReadingStudioService) -> dict[str, int]:
     }
 
 
-def mistake_items(service: ReadingStudioService) -> list[dict[str, Any]]:
+def mistake_items(
+    service: ReadingStudioService, *, attempts: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
     """每一道做错过的题，按"错得最多"排序；错误次数与最后出现时间都带上。"""
-    rows = _scored_attempts(service)
+    rows = _scored_attempts(service, attempts=attempts)
     wrong: dict[tuple[str, str, int], dict[str, Any]] = {}
     for row in rows:  # newest first, so the first sighting is the latest attempt
         for result in row["results"]:
@@ -786,12 +785,15 @@ def _scored_attempts(
     service: ReadingStudioService,
     *,
     status: str = "submitted",
+    attempts: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Submitted attempts with their package and per-question results, newest first."""
     units: dict[str, Any] = {}
     packages: dict[tuple[str, str], Any] = {}
     rows: list[dict[str, Any]] = []
-    for attempt in service.repository.list_practice_attempts():
+    if attempts is None:
+        attempts = service.repository.list_practice_attempts()
+    for attempt in attempts:
         if attempt["status"] != status:
             continue
         unit_id = attempt["unit_id"]

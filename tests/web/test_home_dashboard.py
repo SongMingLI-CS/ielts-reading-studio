@@ -143,3 +143,39 @@ def test_home_puts_the_next_step_above_secondary_tools(
     page = client.get("/")
     assert page.text.index('class="home-priority"') < page.text.index('class="home-tools"')
     assert "选择工作区" in page.text
+
+
+def test_library_queries_do_not_scale_with_unfinished_corpus_count(client, web_service, sample_txt):
+    from sqlalchemy import event
+
+    repo = web_service.repository
+    manifest = web_service.import_source(sample_txt)
+    corpus = repo.get_corpus(manifest.units[0].corpus_id)
+    statements = []
+
+    def count(_conn, _cursor, statement, *_args):
+        if statement.strip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    engine = web_service.database.engine
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        for route in ("/", "/practice", "/vocabulary"):
+            # Compare the same request before and after adding twenty non-deliverable books.
+            statements.clear()
+            first = client.get(route)
+            assert first.status_code == 200
+            baseline = len(statements)
+            for number in range(20):
+                key = f"book-{len(route)}-{number}"
+                repo.add_corpus(corpus.model_copy(update={"id": key, "source_hash": key}))
+                repo.add_units([
+                    unit.model_copy(update={"id": f"{key}-{unit.ordinal}", "corpus_id": key})
+                    for unit in manifest.units
+                ])
+            statements.clear()
+            second = client.get(route)
+            assert second.status_code == 200
+            assert len(statements) <= baseline + 1, (route, len(statements), baseline)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)

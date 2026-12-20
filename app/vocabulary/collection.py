@@ -6,10 +6,15 @@ import datetime as dt
 import hashlib
 from typing import Any
 
-from app.models import UnitStatus
+from app.models import Corpus, GenerationUnit
 
 
-def collect_vocabulary(service: Any, *, include_marks: bool = True) -> list[dict[str, Any]]:
+def collect_vocabulary(
+    service: Any,
+    *,
+    include_marks: bool = True,
+    library: list[tuple[Corpus, GenerationUnit]] | None = None,
+) -> list[dict[str, Any]]:
     """全部词条，按"出现篇数多、字母序"排序。
 
     同一个词在不同篇目里出现时合并为一条，保留第一个非空释义/音标/例句，
@@ -17,44 +22,43 @@ def collect_vocabulary(service: Any, *, include_marks: bool = True) -> list[dict
     """
     marks = service.repository.list_vocabulary_marks() if include_marks else {}
     merged: dict[str, dict[str, Any]] = {}
-    for corpus in service.repository.list_corpora():
-        for unit in service.repository.list_units(corpus.id):
-            if unit.status != UnitStatus.COMPLETED:
+    if library is None:
+        library = service.repository.completed_library()
+    for _, unit in library:
+        try:
+            package = service.load_package(unit.id)
+        except (FileNotFoundError, ValueError):
+            continue
+        for entry in package.passage.vocabulary:
+            key = entry.word.strip().casefold()
+            if not key:
                 continue
-            try:
-                package = service.load_package(unit.id)
-            except (FileNotFoundError, ValueError):
-                continue
-            for entry in package.passage.vocabulary:
-                key = entry.word.strip().casefold()
-                if not key:
-                    continue
-                row = merged.setdefault(
-                    key,
-                    {
-                        "word": entry.word.strip(),
-                        "key": key,
-                        "pronunciation": entry.pronunciation,
-                        "part_of_speech": entry.part_of_speech,
-                        "chinese_meaning": entry.chinese_meaning,
-                        "collocations": list(entry.collocations),
-                        "example": entry.example,
-                        "passages": [],
-                        "unit_ids": [],
-                        "status": marks.get(key, ""),
-                    },
-                )
-                if package.passage.title not in row["passages"]:
-                    row["passages"].append(package.passage.title)
-                if unit.id not in row["unit_ids"]:
-                    row["unit_ids"].append(unit.id)
-                row["pronunciation"] = row["pronunciation"] or entry.pronunciation
-                row["part_of_speech"] = row["part_of_speech"] or entry.part_of_speech
-                row["chinese_meaning"] = row["chinese_meaning"] or entry.chinese_meaning
-                row["example"] = row["example"] or entry.example
-                for collocation in entry.collocations:
-                    if collocation not in row["collocations"]:
-                        row["collocations"].append(collocation)
+            row = merged.setdefault(
+                key,
+                {
+                    "word": entry.word.strip(),
+                    "key": key,
+                    "pronunciation": entry.pronunciation,
+                    "part_of_speech": entry.part_of_speech,
+                    "chinese_meaning": entry.chinese_meaning,
+                    "collocations": list(entry.collocations),
+                    "example": entry.example,
+                    "passages": [],
+                    "unit_ids": [],
+                    "status": marks.get(key, ""),
+                },
+            )
+            if package.passage.title not in row["passages"]:
+                row["passages"].append(package.passage.title)
+            if unit.id not in row["unit_ids"]:
+                row["unit_ids"].append(unit.id)
+            row["pronunciation"] = row["pronunciation"] or entry.pronunciation
+            row["part_of_speech"] = row["part_of_speech"] or entry.part_of_speech
+            row["chinese_meaning"] = row["chinese_meaning"] or entry.chinese_meaning
+            row["example"] = row["example"] or entry.example
+            for collocation in entry.collocations:
+                if collocation not in row["collocations"]:
+                    row["collocations"].append(collocation)
     rows = sorted(
         merged.values(),
         key=lambda row: (-len(row["passages"]), row["word"].casefold()),
@@ -82,14 +86,16 @@ def review_version(state: dict | None) -> str:
     return hashlib.sha256(repr(fields).encode("utf8")).hexdigest()
 
 
-def study_rows(service: Any) -> list[dict[str, Any]]:
+def study_rows(
+    service: Any, *, library: list[tuple[Corpus, GenerationUnit]] | None = None
+) -> list[dict[str, Any]]:
     """全部词条 + 复习状态（box / 到期时间 / 复习次数）。
 
     首页与词汇页都要判断"今天该复习哪些词"，判定逻辑必须只有一份，否则两处会
     对同一个词给出不同的到期待办。
     """
 
-    rows = collect_vocabulary(service)
+    rows = collect_vocabulary(service, library=library)
     reviews = service.repository.list_vocabulary_reviews()
     for row in rows:
         state = reviews.get(row["key"])
