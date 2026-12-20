@@ -871,6 +871,15 @@ class Repository:
                 )
             )
 
+    def list_job_usage_records(self, job_id: str) -> list[UsageRecord]:
+        with self.database.engine.connect() as connection:
+            rows = connection.execute(
+                select(usage_records)
+                .where(usage_records.c.job_id == job_id)
+                .order_by(usage_records.c.id)
+            ).mappings()
+            return [_model(row, UsageRecord) for row in rows]
+
     def list_usage_records(self, unit_id: str) -> list[UsageRecord]:
         with self.database.engine.connect() as connection:
             rows: Iterable[RowMapping] = connection.execute(

@@ -157,3 +157,27 @@ def test_failure_after_a_billable_response_keeps_usage(pipeline_app, fakes):
     fakes.author.create_brief = invalid
     assert make_runner(pipeline_app, fakes).run(unit.id).status == UnitStatus.FAILED
     assert [(u.input_tokens, u.output_tokens) for u in repo.list_usage_records(unit.id)] == [(17, 3)]
+
+
+def test_diagnostic_write_failure_cannot_drop_paid_receipt(pipeline_app, fakes, monkeypatch):
+    from app.agents.base import ModelResult
+    from tests.pipeline.test_unit_runner import make_runner
+
+    _, repo, store, unit = pipeline_app
+    create = fakes.author.create_brief
+
+    def paid(*args, **kwargs):
+        fakes.author.last_result = ModelResult(
+            payload={}, raw_text="{}", input_tokens=5, output_tokens=3, usage_known=True
+        )
+        return create(*args, **kwargs)
+
+    def unavailable(*args):
+        raise OSError("diagnostic storage full")
+
+    monkeypatch.setattr(fakes.author, "create_brief", paid)
+    monkeypatch.setattr(store, "write_raw_response", unavailable)
+    with pytest.raises(OSError):
+        make_runner(pipeline_app, fakes).run(unit.id)
+    receipts = repo.list_usage_records(unit.id)
+    assert len(receipts) == 1 and receipts[0].input_tokens == 5 and receipts[0].usage_known

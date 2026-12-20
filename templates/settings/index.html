@@ -17,10 +17,23 @@
   </div>
 </section>
 {% endfor %}
+<section class="config-block" aria-labelledby="usage-title">
+  <header class="config-head"><div>
+    <h2 id="usage-title">今日模型用量 · UTC</h2>
+    <p>按当前工作区登记，包含阅读、写作、技术学习和连接测试的重试。独立小说组件另计。</p>
+  </div></header>
+  <dl class="preview-facts">
+    <div><dt>已登记请求</dt><dd>{{ usage.attempts }} / {{ daily_limit if daily_limit is not none else '未设限' }}</dd></div>
+    <div><dt>已知输入 / 输出 tokens</dt><dd>{{ usage.input_tokens }} / {{ usage.output_tokens }}</dd></div>
+    <div><dt>用量不完整</dt><dd>{{ usage.unknown }} 次（含待核对 {{ usage.pending }} 次）</dd></div>
+  </dl>
+  <p class="probe-hint">发送前占用次数，中断也会保留。缺少回执时费用未知，请以供应商账单为准。
+    可在 config.yaml 中设置 <code>provider_daily_request_limit</code>，0 表示暂停请求。所有进程需同步重启。</p>
+</section>
 <section class="connection-check" aria-labelledby="connection-title">
   <div>
     <h2 id="connection-title">连接检查</h2>
-    <p class="probe-hint">向 {{ groups[0].rows[0].value }} 发送一次极小的真实请求，确认密钥、余额和模型名可用。</p>
+    <p class="probe-hint">向 {{ groups[0].rows[0].value }} 发送极小的真实请求（最多尝试两次），确认密钥、余额和模型名可用。</p>
   </div>
   <div>
     <form class="probe-form" action="/settings/test-provider" method="post">{{ csrf_field() }}

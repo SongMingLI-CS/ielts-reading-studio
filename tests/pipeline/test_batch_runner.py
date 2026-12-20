@@ -81,3 +81,70 @@ def test_auth_failure_blocks_job_and_stops_new_claims(pipeline_app):
     assert summary.blocked
     assert fake.calls <= config.concurrency
     assert repository.get_job("job-1")["status"] == "blocked"
+
+
+def test_job_totals_keep_old_receipts_separate_and_count_unknown_retries(pipeline_app, monkeypatch):
+    import json
+
+    from app.models import UsageRecord
+
+    config, repo, store, unit = pipeline_app
+    repo.create_job("older", unit.corpus_id, "failed", {})
+    repo.create_job("fresh", unit.corpus_id, "queued", {"unit_ids": [unit.id]})
+    repo.assign_units_to_job([unit.id], "fresh")
+    repo.add_usage_record(unit.id, UsageRecord(stage="brief", input_tokens=300), job_id="older")
+    repo.add_usage_record(unit.id, UsageRecord(stage="brief", input_tokens=11, retries=2), job_id="fresh")
+    repo.add_usage_record(unit.id, UsageRecord(stage="review", output_tokens=4, usage_known=True), job_id="fresh")
+    monkeypatch.setattr(repo, "list_usage_records", lambda *args: (_ for _ in ()).throw(AssertionError()))
+    BatchRunner(config, repo, store, ConcurrentFakeRunner(repo)).run("fresh")
+    report = json.loads((store.root / "reports/fresh-summary.json").read_text("utf8"))
+    assert report["token_totals"] == {"input": 11, "output": 4}
+    assert report["request_attempts"] == 4
+    assert report["unknown_usage_attempts"] == 3
+
+
+def test_denied_or_stale_workers_cannot_reserve_a_new_call(pipeline_app):
+    import pytest
+
+    from app.pipeline.queue import JobQueue
+    from app.storage.lease import LeaseLost, owned_by
+    from app.storage.metering import RequestMeter
+
+    _, repo, _, unit = pipeline_app
+    repo.create_job("j", unit.corpus_id, "queued", {"unit_ids": [unit.id]})
+    queue = JobQueue(repo.database)
+    job = queue.claim("worker-a")
+    meter = RequestMeter(repo.database)
+    with owned_by(repo.database, job):
+        first = meter.reserve("brief", 0, limit=2)
+        assert queue.cancel("j")
+        meter.finish(first, "ok", input_tokens=3, output_tokens=4, usage_known=True, elapsed_ms=7)
+        with pytest.raises(LeaseLost):
+            meter.reserve("brief", 1, limit=2)
+    assert meter.today().attempts == 1
+    assert meter.for_job("j").input_tokens == 3
+    assert repo.get_job("j")["status"] == "cancelled"
+
+
+def test_count_receipts_once_including_interrupted_calls(pipeline_app):
+    import json
+
+    from app.models import UsageRecord
+    from app.storage.metering import RequestMeter, usage_scope
+
+    config, repo, store, unit = pipeline_app
+    repo.create_job("fresh", unit.corpus_id, "queued", {"unit_ids": [unit.id]})
+    repo.assign_units_to_job([unit.id], "fresh")
+    meter = RequestMeter(repo.database)
+    with usage_scope("fresh"):
+        first = meter.reserve("brief", 0, limit=None)
+        meter.finish(first, "ok", input_tokens=7, output_tokens=5, usage_known=True, elapsed_ms=1)
+        meter.reserve("review", 0, limit=None)
+    repo.add_usage_record(unit.id, UsageRecord(
+        stage="brief", input_tokens=7, output_tokens=5, usage_known=True, metered=True,
+    ), job_id="fresh")
+    BatchRunner(config, repo, store, ConcurrentFakeRunner(repo)).run("fresh")
+    report = json.loads((store.root / "reports/fresh-summary.json").read_text("utf8"))
+    assert report["token_totals"] == {"input": 7, "output": 5}
+    assert report["request_attempts"] == 2
+    assert report["unknown_usage_attempts"] == report["pending_attempts"] == 1

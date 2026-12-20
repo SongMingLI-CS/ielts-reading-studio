@@ -242,7 +242,7 @@ def _probe_provider(service: ReadingStudioService) -> dict[str, Any]:
     )
     started = time.monotonic()
     try:
-        provider = DeepSeekProvider(config, max_retries=1)
+        provider = DeepSeekProvider(config, max_retries=1, meter=service.meter)
         result = provider.complete_json(request)
     except (ProviderError, ImportError, OSError, ValueError) as exc:
         # Every provider and transport failure is reported on the page instead of
@@ -259,6 +259,7 @@ def _probe_provider(service: ReadingStudioService) -> dict[str, Any]:
         "detail": (
             f"返回 {_short(result.payload)} · "
             f"用量 {result.input_tokens}+{result.output_tokens} tokens"
+            + ("" if result.usage_known else "（用量不完整，仅列已知部分）")
         ),
         "elapsed": round(time.monotonic() - started, 2),
     }
@@ -309,6 +310,8 @@ def settings_page(
             "groups": _settings_groups(service),
             "secrets": _secret_state(service.config),
             "probe": probe,
+            "usage": service.meter.today(),
+            "daily_limit": service.config.provider_daily_request_limit,
             "storage": [
                 {"label": "语料源文件", **_path_size(service.config.input_dir)},
                 {"label": "数据库", **_path_size(service.config.database_path)},

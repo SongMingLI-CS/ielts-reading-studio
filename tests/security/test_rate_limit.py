@@ -190,7 +190,7 @@ def test_expensive_endpoints_are_rate_limited(web_service, monkeypatch):
     from app.agents.base import ModelResult
 
     class StubProvider:
-        def __init__(self, config, *, max_retries=None):
+        def __init__(self, config, *, meter, max_retries=None):
             self.config = config
 
         def complete_json(self, request):

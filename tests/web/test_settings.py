@@ -75,9 +75,22 @@ def test_provider_probe_without_key_reports_actionable_status(client, monkeypatc
     assert "DEEPSEEK_API_KEY" in location
 
 
+def test_settings_distinguish_incomplete_and_pending_usage(keyed_client):
+    service = keyed_client.app.state.service
+    service.config.provider_daily_request_limit = 4
+    first = service.meter.reserve("author_brief", 0, limit=4)
+    service.meter.finish(first, "invalid_json_response", input_tokens=8, output_tokens=2,
+                         usage_known=True, elapsed_ms=7)
+    service.meter.reserve("reading_vocabulary", 0, limit=4)
+    page = keyed_client.get("/settings").text
+    assert "今日模型用量" in page and "2 / 4" in page
+    assert "8 / 2" in page and "1 次（含待核对 1 次）" in page
+    assert first not in page
+
+
 def test_provider_probe_reports_success_and_redacts_key(keyed_client, monkeypatch):
     class StubProvider:
-        def __init__(self, config, *, max_retries=3):
+        def __init__(self, config, *, meter, max_retries=3):
             self.config = config
 
         def complete_json(self, request):
@@ -99,7 +112,7 @@ def test_provider_probe_reports_success_and_redacts_key(keyed_client, monkeypatc
 
 def test_provider_probe_redacts_key_from_provider_errors(keyed_client, monkeypatch):
     class FailingProvider:
-        def __init__(self, config, *, max_retries=3):
+        def __init__(self, config, *, meter, max_retries=3):
             self.config = config
 
         def complete_json(self, request):

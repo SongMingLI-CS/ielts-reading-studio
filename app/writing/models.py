@@ -94,6 +94,7 @@ class WritingEvaluationRecord(BaseModel):
     response: WritingEvaluationResponse
     model: str
     prompt_version: str
+    usage_known: bool = False
     input_tokens: int = Field(0, ge=0)
     output_tokens: int = Field(0, ge=0)
     elapsed_ms: int = Field(0, ge=0)

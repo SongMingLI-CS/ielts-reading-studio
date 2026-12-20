@@ -4,7 +4,7 @@ import json
 import random
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.config import AppConfig, redact_secrets
 from app.security.budget import check_prompt, clamp_max_tokens, enforce
@@ -12,6 +12,7 @@ from app.security.budget import check_prompt, clamp_max_tokens, enforce
 from .base import (
     EmptyResponseError,
     InvalidResponseError,
+    MeteringError,
     ModelRequest,
     ModelResult,
     ProviderAuthError,
@@ -22,6 +23,9 @@ from .base import (
     TruncatedResponseError,
 )
 
+if TYPE_CHECKING:
+    from app.storage.metering import RequestMeter
+
 
 class DeepSeekProvider:
     """Small OpenAI-compatible adapter with bounded transport retries."""
@@ -31,6 +35,7 @@ class DeepSeekProvider:
         config: AppConfig,
         *,
         client: Any | None = None,
+        meter: RequestMeter | None = None,
         sleep: Callable[[float], None] = time.sleep,
         jitter: Callable[[], float] = random.random,
         max_retries: int | None = None,
@@ -39,6 +44,7 @@ class DeepSeekProvider:
         if selected_retries < 0:
             raise ValueError("max_retries cannot be negative")
         self.config = config
+        self.meter = meter
         if client is None:
             if config.deepseek_api_key is None:
                 raise ProviderAuthError("DEEPSEEK_API_KEY is required for API work")
@@ -72,7 +78,12 @@ class DeepSeekProvider:
 
         started = time.perf_counter()
         retries = 0
+        limit = self.config.provider_daily_request_limit
+        if self.meter is None and limit is not None:
+            raise MeteringError("启用每日限额时必须配置工作区请求登记。")
         while True:
+            receipt = self.meter.reserve(request.stage, retries, limit=limit) if self.meter else None
+            sent = time.perf_counter()
             try:
                 response = self.client.chat.completions.create(
                     model=request.model,
@@ -88,19 +99,55 @@ class DeepSeekProvider:
                     # payload, not hidden reasoning content.
                     extra_body={"thinking": {"type": "disabled"}},
                 )
-                return self._normalize(response, retries, started)
-            except ProviderError:
+            except ProviderError as error:
+                self._finish(receipt, error, sent, started)
                 raise
             except Exception as exc:
                 error = _classify_transport_error(exc, retries=retries)
+                self._finish(receipt, error, sent, started)
                 if not error.retryable or retries >= self.max_retries:
                     raise error from exc
                 delay = (2**retries) * (1 + 0.25 * self.jitter())
                 self.sleep(delay)
                 retries += 1
+                continue
+
+            # A response may be charged even if validation fails. Never retry a
+            # local accounting failure as if it were a transport failure.
+            try:
+                result = self._normalize(response, retries)
+            except ProviderError as error:
+                self._finish(receipt, error, sent, started, response)
+                raise
+            except (ValueError, TypeError, KeyError, IndexError, RecursionError):
+                error = InvalidResponseError("Provider returned a malformed response", retries=retries)
+                self._finish(receipt, error, sent, started, response)
+                raise error from None
+            self._finish(receipt, result, sent, started, response)
+            return result
+
+    def _finish(
+        self, receipt: str | None, result: ModelResult | ProviderError,
+        sent: float, started: float, response: Any = None,
+    ) -> None:
+        now = time.perf_counter()
+        usage = getattr(response, "usage", None)
+        prompt = _count(getattr(usage, "prompt_tokens", None))
+        completion = _count(getattr(usage, "completion_tokens", None))
+        result.usage_known = prompt is not None and completion is not None
+        result.input_tokens = prompt or 0
+        result.output_tokens = completion or 0
+        result.elapsed_ms = max(0, int((now - started) * 1000))
+        result.metered = receipt is not None
+        if receipt is not None and self.meter is not None:
+            self.meter.finish(
+                receipt, result.code if isinstance(result, ProviderError) else "ok",
+                input_tokens=result.input_tokens, output_tokens=result.output_tokens,
+                usage_known=result.usage_known, elapsed_ms=max(0, int((now - sent) * 1000)),
+            )
 
     @staticmethod
-    def _normalize(response: Any, retries: int, started: float) -> ModelResult:
+    def _normalize(response: Any, retries: int) -> ModelResult:
         choices = getattr(response, "choices", None)
         if not choices:
             raise EmptyResponseError("Provider returned no choices", retries=retries)
@@ -124,13 +171,9 @@ class DeepSeekProvider:
         if not isinstance(payload, dict):
             raise InvalidResponseError("Provider JSON response must be an object", retries=retries)
 
-        usage = getattr(response, "usage", None)
         return ModelResult(
             payload=payload,
             raw_text=content,
-            input_tokens=_nonnegative_int(getattr(usage, "prompt_tokens", 0)),
-            output_tokens=_nonnegative_int(getattr(usage, "completion_tokens", 0)),
-            elapsed_ms=max(0, int((time.perf_counter() - started) * 1000)),
             retries=retries,
             model=getattr(response, "model", None),
             response_id=getattr(response, "id", None),
@@ -138,11 +181,8 @@ class DeepSeekProvider:
         )
 
 
-def _nonnegative_int(value: Any) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
+def _count(value: Any) -> int | None:
+    return value if type(value) is int and 0 <= value <= 2_147_483_647 else None
 
 
 def _classify_transport_error(exc: Exception, *, retries: int) -> ProviderError:

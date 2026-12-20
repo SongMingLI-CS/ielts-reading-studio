@@ -11,6 +11,7 @@ from app.models import GenerationUnit, UnitStatus
 from app.planning.estimate import estimate_run
 from app.storage.artifacts import ArtifactStore
 from app.storage.lease import owns_job
+from app.storage.metering import RequestMeter
 from app.storage.repositories import Repository
 
 from .unit_runner import UnitRunResult
@@ -172,11 +173,13 @@ class BatchRunner:
         total = len(units)
         completed = sum(unit.status == UnitStatus.COMPLETED for unit in units)
         failed = sum(unit.status in {UnitStatus.FAILED, UnitStatus.NEEDS_REVIEW} for unit in units)
-        usage_by_unit = {
-            unit.id: self.repository.list_usage_records(unit.id)
-            for unit in units
-        }
-        all_usage = [usage for records in usage_by_unit.values() for usage in records]
+        all_usage = self.repository.list_job_usage_records(job_id)
+        # Count metered attempts once, including interrupted requests that have
+        # no stage result. Older logical records are estimates with unknown retries.
+        receipts = RequestMeter(self.repository.database).for_job(job_id)
+        legacy = [usage for usage in all_usage if not usage.metered]
+        attempts = receipts.attempts + sum(1 + usage.retries for usage in legacy)
+        unknown = receipts.unknown + sum(usage.retries + int(not usage.usage_known) for usage in legacy)
         self.store.write_json(
             f"reports/{job_id}-summary.json",
             {
@@ -193,9 +196,12 @@ class BatchRunner:
                 "question_type_distribution": _counts(
                     value.value for unit in units for value in unit.question_types
                 ),
+                "request_attempts": attempts,
+                "unknown_usage_attempts": unknown,
+                "pending_attempts": receipts.pending,
                 "token_totals": {
-                    "input": sum(usage.input_tokens for usage in all_usage),
-                    "output": sum(usage.output_tokens for usage in all_usage),
+                    "input": receipts.input_tokens + sum(usage.input_tokens for usage in legacy),
+                    "output": receipts.output_tokens + sum(usage.output_tokens for usage in legacy),
                 },
                 "revision_counts": {
                     "author": sum("author_passage_revision" in usage.stage for usage in all_usage),

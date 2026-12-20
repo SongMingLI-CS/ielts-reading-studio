@@ -95,3 +95,16 @@ def test_writing_evaluation_api_maps_invalid_model_payload(client, web_service):
 
     assert response.status_code == 502
     assert response.json()["detail"]["code"] == "invalid_model_response"
+
+
+def test_local_limit_is_not_a_remote_failure(client, web_service):
+    from app.agents.base import DailyLimitError
+
+    class Provider:
+        def complete_json(self, request):
+            raise DailyLimitError("今日请求已达上限")
+
+    web_service._provider = Provider()
+    response = client.post("/api/writing/evaluate", json=request_body())
+    assert response.status_code == 429
+    assert response.json()["detail"]["code"] == "daily_request_limit"

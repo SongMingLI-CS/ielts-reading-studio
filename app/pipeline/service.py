@@ -34,6 +34,7 @@ from app.security.budget import check_batch_cost, enforce
 from app.storage.artifacts import ArtifactStore
 from app.storage.database import Database
 from app.storage.lease import owned_by, owns_job
+from app.storage.metering import RequestMeter
 from app.storage.repositories import (
     RUNNING_RECOVERY_STATUSES,
     CapacityExceeded,
@@ -66,6 +67,7 @@ class ReadingStudioService:
         # is not something the rest of the application can reason about.
         self.migration = self.database.migrate()
         self.repository = Repository(self.database)
+        self.meter = RequestMeter(self.database)
         # Shared with the worker process: the web side only enqueues, the worker claims.
         self.queue = JobQueue(self.database, lease_seconds=config.job_lease_seconds)
         self.store = ArtifactStore(config.output_dir)
@@ -79,7 +81,7 @@ class ReadingStudioService:
     ) -> WritingEvaluationResponse:
         provider = self._provider
         if provider is None:
-            provider = DeepSeekProvider(self.config)
+            provider = DeepSeekProvider(self.config, meter=self.meter)
             self._provider = provider
         return WritingEvaluationService(provider, self.config, self.repository).evaluate(
             submission
@@ -150,7 +152,7 @@ class ReadingStudioService:
     def unit_runner(self, question_index: QuestionIndex | None = None) -> UnitRunner:
         provider = self._provider
         if provider is None:
-            provider = DeepSeekProvider(self.config)
+            provider = DeepSeekProvider(self.config, meter=self.meter)
             self._provider = provider
         return UnitRunner(
             config=self.config,

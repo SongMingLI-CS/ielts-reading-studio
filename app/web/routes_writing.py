@@ -5,7 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException
 from starlette.requests import Request
 
-from app.agents.base import AgentSchemaError, ProviderError
+from app.agents.base import AgentSchemaError, DailyLimitError, ProviderError
 from app.config import redact_secrets
 from app.pipeline.service import ReadingStudioService
 from app.security.budget import BudgetError
@@ -37,7 +37,7 @@ def evaluate_writing(
         ) from exc
     except ProviderError as exc:
         raise HTTPException(
-            status_code=502,
+            status_code=429 if isinstance(exc, DailyLimitError) else 502,
             detail={"code": exc.code, "message": redact_secrets(exc)},
         ) from exc
     except AgentSchemaError as exc:

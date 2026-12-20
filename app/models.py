@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import AliasChoices, BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field, model_serializer, model_validator
 
 
 class Difficulty(StrEnum):
@@ -186,12 +186,25 @@ class QuestionGroup(BaseModel):
 
 
 class UsageRecord(BaseModel):
+    # Old receipts cannot distinguish a reported zero from an absent count.
+    usage_known: bool = False
+    metered: bool = False
     stage: str
     input_tokens: int = 0
     output_tokens: int = 0
     elapsed_ms: int = 0
     retries: int = 0
     error_type: str | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_receipt(self, handler):
+        # Practice snapshots bind to the original canonical JSON. Omitting new
+        # false defaults keeps an old snapshot byte-for-byte reproducible.
+        values = handler(self)
+        for flag in ("usage_known", "metered"):
+            if not values.get(flag):
+                values.pop(flag, None)
+        return values
 
 
 class QualityIssue(BaseModel):

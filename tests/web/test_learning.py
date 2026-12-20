@@ -536,3 +536,18 @@ def test_provider_routes_have_precise_task_limits(web_service):
         assert runtime.policy_for_path("GET", path) is None
     for path in ("/api/learn/d/s/progress", "/api/learn/d/s/quiz", "/somewhere/vocabulary"):
         assert runtime.policy_for_path("POST", path) is None
+
+
+def test_denied_learning_requests_report_local_limit(client, web_service):
+    from app.agents.base import DailyLimitError
+
+    class Provider:
+        def complete_json(self, request):
+            raise DailyLimitError("今日请求已达上限")
+
+    _, doc = save(web_service)
+    web_service._provider = Provider()
+    for kind in ("guide", "vocabulary"):
+        response = client.post(f"/api/learn/{doc.id}/{doc.sections[0].id}/{kind}")
+        assert response.status_code == 429
+        assert "今日请求已达上限" in response.text

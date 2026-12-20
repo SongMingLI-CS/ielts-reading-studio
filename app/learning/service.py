@@ -158,7 +158,7 @@ class LearningService:
         if cached:
             return cached
         enforce(check_text_length(section.text, limit=18000, label="本章节原文"))
-        provider = self.studio._provider or DeepSeekProvider(self.studio.config)
+        provider = self.studio._provider or DeepSeekProvider(self.studio.config, meter=self.studio.meter)
         result = provider.complete_json(
             ModelRequest(
                 stage="technical_learning",
@@ -224,7 +224,7 @@ class LearningService:
         if not re.search(r"[A-Za-z]{2,}", prose):
             raise ValueError("本节没有可解释的英文正文，请选择含说明文字的小节。")
         enforce(check_text_length(prose, limit=18000, label="本节英文正文"))
-        provider = self.studio._provider or DeepSeekProvider(self.studio.config)
+        provider = self.studio._provider or DeepSeekProvider(self.studio.config, meter=self.studio.meter)
         result = provider.complete_json(
             ModelRequest(
                 stage="reading_vocabulary",

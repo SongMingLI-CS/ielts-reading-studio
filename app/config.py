@@ -114,6 +114,8 @@ class AppConfig(BaseModel):
     max_output_tokens: int = Field(16_000, ge=500, le=64_000)
     provider_timeout_seconds: float = Field(60.0, ge=5.0, le=600.0)
     provider_connect_timeout_seconds: float = Field(10.0, ge=1.0, le=120.0)
+    # UTC, per state database, including retries. None keeps the former behavior.
+    provider_daily_request_limit: int | None = Field(None, strict=True, ge=0)
     provider_max_retries: int = Field(3, ge=0, le=5)
     max_writing_chars: int = Field(12_000, ge=500, le=100_000)
 

@@ -283,7 +283,7 @@ def test_database_created_by_metadata_is_stamped_at_its_matching_revision(
             connection.execute(text(statement))
 
     assert looks_like_legacy_database(database.engine) is True
-    assert detect_legacy_revision(database.engine) == "0005"
+    assert detect_legacy_revision(database.engine) == "0006"
 
     result = database.migrate()
 
@@ -293,16 +293,17 @@ def test_database_created_by_metadata_is_stamped_at_its_matching_revision(
     assert database.schema_revision() == result.head_revision
 
 
-def test_0004_to_0005_preserves_attempts(tmp_path: Path) -> None:
+@pytest.mark.parametrize("previous", ["0004", "0005"])
+def test_upgrade_preserves_attempts(tmp_path: Path, previous: str) -> None:
     database = Database(tmp_path / "prior.db")
     config = alembic_config(str(database.engine.url))
-    command.upgrade(config, "0004")
+    command.upgrade(config, previous)
     with database.engine.begin() as connection:
         for statement in LEGACY_ROWS:
             connection.execute(text(statement))
-    assert database.migrate().from_revision == "0004"
-    assert database.migrate().to_revision == "0005"
+    assert database.migrate().from_revision == previous
+    assert database.migrate().to_revision == "0006"
     assert row_counts(database.engine) == dict.fromkeys(TRACKED_TABLES, 1)
     assert set(inspect(database.engine).get_table_names()) >= {
-        "worker_signals", "practice_versions", "review_decisions",
+        "worker_signals", "practice_versions", "review_decisions", "provider_attempts",
     }

@@ -25,6 +25,7 @@ from app.models import (
 from app.planning.units import question_total
 from app.storage.artifacts import ArtifactStore
 from app.storage.cache import stage_cache_key
+from app.storage.metering import usage_scope
 from app.storage.repositories import Repository
 from app.validators.passage import validate_passage
 from app.validators.questions import validate_questions
@@ -384,7 +385,8 @@ class UnitRunner:
         previous_result = getattr(owner, "last_result", None)
         try:
             try:
-                value = invoke()
+                with usage_scope(job_id):
+                    value = invoke()
             finally:
                 # The provider can bill a response that later fails schema validation.
                 result = getattr(owner, "last_result", None)
@@ -429,6 +431,11 @@ class UnitRunner:
                     unit.id,
                     UsageRecord(
                         stage=stage,
+                        input_tokens=exc.input_tokens,
+                        output_tokens=exc.output_tokens,
+                        usage_known=exc.usage_known,
+                        metered=exc.metered,
+                        elapsed_ms=exc.elapsed_ms,
                         retries=exc.retries,
                         error_type=exc.code,
                     ),
@@ -444,6 +451,19 @@ class UnitRunner:
         attempt: int,
         result: ModelResult,
     ) -> None:
+        self.repository.add_usage_record(
+            unit_id,
+            UsageRecord(
+                stage=stage,
+                usage_known=result.usage_known,
+                metered=result.metered,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                elapsed_ms=result.elapsed_ms,
+                retries=result.retries,
+            ),
+            job_id=job_id,
+        )
         self.store.write_raw_response(
             unit_id,
             stage,
@@ -455,23 +475,13 @@ class UnitRunner:
                 "raw_text": result.raw_text,
                 "payload": result.payload,
                 "usage": {
+                    "usage_known": result.usage_known,
                     "input_tokens": result.input_tokens,
                     "output_tokens": result.output_tokens,
                     "elapsed_ms": result.elapsed_ms,
                     "retries": result.retries,
                 },
             },
-        )
-        self.repository.add_usage_record(
-            unit_id,
-            UsageRecord(
-                stage=stage,
-                input_tokens=result.input_tokens,
-                output_tokens=result.output_tokens,
-                elapsed_ms=result.elapsed_ms,
-                retries=result.retries,
-            ),
-            job_id=job_id,
         )
 
     def _move(self, unit_id: str, target: UnitStatus) -> None:

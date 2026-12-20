@@ -140,6 +140,23 @@ Index(
     sqlite_where=stage_attempts.c.status == "completed",
 )
 
+# Independent receipts must survive deletion or reassignment of a generation unit.
+provider_attempts = Table(
+    "provider_attempts",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("day_utc", String, nullable=False, index=True),
+    Column("job_id", String, index=True),
+    Column("stage", String, nullable=False),
+    Column("retry_index", Integer, nullable=False),
+    Column("outcome", String, nullable=False),
+    Column("input_tokens", Integer, nullable=False, server_default="0"),
+    Column("output_tokens", Integer, nullable=False, server_default="0"),
+    Column("usage_known", Integer, nullable=False, server_default="0"),
+    Column("elapsed_ms", Integer, nullable=False, server_default="0"),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)
+
 usage_records = Table(
     "usage_records",
     metadata,

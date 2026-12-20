@@ -103,6 +103,7 @@ class WritingEvaluationService:
                 response=response,
                 model=result.model or self.config.writing_model,
                 prompt_version=WRITING_EVALUATION_PROMPT_VERSION,
+                usage_known=result.usage_known,
                 input_tokens=result.input_tokens,
                 output_tokens=result.output_tokens,
                 elapsed_ms=result.elapsed_ms,

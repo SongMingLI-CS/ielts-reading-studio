@@ -19,6 +19,8 @@ class ModelRequest(BaseModel):
 class ModelResult(BaseModel):
     """Normalized provider response and auditable usage metadata."""
 
+    usage_known: bool = False
+    metered: bool = False
     payload: dict[str, Any]
     raw_text: str
     input_tokens: int = Field(0, ge=0)
@@ -46,6 +48,25 @@ class ProviderError(RuntimeError):
     def __init__(self, message: str, *, retries: int = 0):
         super().__init__(message)
         self.retries = retries
+        self.usage_known = False
+        self.metered = False
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.elapsed_ms = 0
+
+
+class MeteringError(ProviderError):
+    code = "request_meter_unavailable"
+    stops_queue = True
+
+    def __init__(self, message: str, *, retries: int = 0):
+        super().__init__(message, retries=retries)
+        # Only the durable ledger may count these attempts. A refusal sends nothing.
+        self.metered = True
+
+
+class DailyLimitError(MeteringError):
+    code = "daily_request_limit"
 
 
 class ProviderAuthError(ProviderError):

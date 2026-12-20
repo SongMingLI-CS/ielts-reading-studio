@@ -6,7 +6,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from app.agents.base import AgentSchemaError, ProviderError
+from app.agents.base import AgentSchemaError, DailyLimitError, ProviderError
 from app.config import redact_secrets
 from app.learning.catalog import CATALOG, fetch_collection
 from app.learning.models import Topic
@@ -231,6 +231,8 @@ def guide(document_id: str, section_id: str, service: Learning):
         raise HTTPException(404, "文档或章节不存在") from None
     except BudgetError as exc:
         raise HTTPException(exc.status_code, str(exc)) from None
+    except DailyLimitError as exc:
+        raise HTTPException(429, str(exc)) from None
     except (ProviderError, AgentSchemaError) as exc:
         raise HTTPException(502, redact_secrets(exc)) from None
 
@@ -247,6 +249,8 @@ def vocabulary(document_id: str, section_id: str, service: Learning):
         raise HTTPException(422, str(exc)) from None
     except BudgetError as exc:
         raise HTTPException(exc.status_code, str(exc)) from None
+    except DailyLimitError as exc:
+        raise HTTPException(429, str(exc)) from None
     except (ProviderError, AgentSchemaError) as exc:
         raise HTTPException(502, redact_secrets(exc)) from None
 
