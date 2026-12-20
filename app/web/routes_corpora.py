@@ -5,7 +5,7 @@ import math
 import os
 import re
 from collections import Counter
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
@@ -82,6 +82,22 @@ def import_form(request: Request):
     )
 
 
+def _publish_source(temporary: Path, destination: Path, digest: str) -> None:
+    """Publish without replacing a previous import or a concurrent winner."""
+    if destination.parent.resolve().parent != temporary.parent.resolve().parent:
+        raise HTTPException(status_code=409, detail="材料目录与上传区不一致")
+    try:
+        os.link(temporary, destination)
+    except FileExistsError:
+        if destination.is_symlink() or not destination.is_file():
+            raise HTTPException(status_code=409, detail="目标不是普通材料文件") from None
+        with destination.open("rb") as source:
+            if file_digest(source, "sha256").hexdigest() != digest:
+                raise HTTPException(status_code=409, detail="已有材料与上传内容不同，已保留原件") from None
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail="当前磁盘无法安全发布文件，请使用支持硬链接的本地目录") from exc
+
+
 @router.post("/corpora/import")
 async def import_upload(
     source: Annotated[UploadFile, File()],
@@ -95,7 +111,6 @@ async def import_upload(
     temporary_dir = service.config.input_dir / ".uploads"
     temporary_dir.mkdir(parents=True, exist_ok=True)
     temporary = temporary_dir / f"{uuid4().hex}.upload"
-    destination: Path | None = None
     written = 0
     digest = sha256()
     try:
@@ -119,15 +134,12 @@ async def import_upload(
         upload_dir = service.config.input_dir / corpus_id_for(digest.hexdigest())
         upload_dir.mkdir(parents=True, exist_ok=True)
         destination = upload_dir / f"source{extension}"
-        os.replace(temporary, destination)
+        _publish_source(temporary, destination, digest.hexdigest())
         manifest = service.import_source(destination)
-    except Exception:
-        if temporary.exists():
-            temporary.unlink()
-        if destination is not None and destination.exists():
-            destination.unlink()
-        raise
     finally:
+        # Once published, a second importer may already reference this path.
+        # Only our private staging file is safe to remove unconditionally.
+        temporary.unlink(missing_ok=True)
         await source.close()
     return RedirectResponse(f"/corpora/{manifest.corpus.id}/preview", status_code=303)
 
@@ -185,7 +197,7 @@ async def rebind_source(
         upload_dir = service.config.input_dir / corpus_id
         upload_dir.mkdir(parents=True, exist_ok=True)
         destination = upload_dir / _safe_filename(source.filename, f"source{extension}")
-        os.replace(temporary, destination)
+        _publish_source(temporary, destination, digest.hexdigest())
         service.import_source(destination)
     finally:
         if temporary.exists():
@@ -262,7 +274,12 @@ def corpus_delete(
             },
             status_code=400,
         )
-    service.delete_corpus(corpus_id)
+    try:
+        deletion = service.delete_corpus(corpus_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if deletion["cleanup_pending"]:
+        raise HTTPException(status_code=409, detail="索引已删除，仍有文件被占用。请在关闭占用程序后核对材料目录。")
     removed_name = impact["corpus"].name
     return RedirectResponse(
         f"/corpora?deleted={quote(removed_name)}", status_code=303
@@ -471,7 +488,7 @@ def _corpus_card(
     if manifest is None:
         manifest = service.importer.load_manifest(corpus)
     jobs = service.repository.list_jobs(corpus.id)
-    approval = service.repository.get_latest_corpus_approval(corpus.id)
+    approval = service.current_approval(corpus.id)
     unit_count = len(units)
     completed = statuses.get(UnitStatus.COMPLETED.value, 0)
     needs_review = statuses.get(UnitStatus.NEEDS_REVIEW.value, 0)
@@ -496,7 +513,7 @@ def _corpus_card(
         "practice_ready": completed,
         "progress": round(completed / unit_count * 100) if unit_count else 0,
         "approved": approval is not None,
-        "approval_unit": (approval or {}).get("unit_id"),
+        "approval_unit": (approval or {}).get("payload", {}).get("unit_id"),
         "job_count": len(jobs),
         "last_job": jobs[0] if jobs else None,
         # 材料卡只说"最近任务 succeeded"没人看得懂，也给不出回任务页的入口。

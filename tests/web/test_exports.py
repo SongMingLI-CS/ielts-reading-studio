@@ -105,3 +105,34 @@ def test_export_center_empty_state_is_self_explanatory(client):
 
     assert "还没有可导出的篇目" in page
     assert "还没有导出过任何文件" in page
+
+
+def test_only_download_files_in_their_export_tree(web_service):
+    from fastapi import HTTPException
+
+    from app.web.routes_exports import _resolve_export
+
+    sibling = web_service.config.output_dir / "exports-old"
+    sibling.mkdir(parents=True)
+    (sibling / "note.txt").write_text("fixture", encoding="utf-8")
+    with pytest.raises(HTTPException) as response:
+        _resolve_export(web_service, "../exports-old/note.txt")
+    assert response.value.status_code == 404
+
+
+def test_bundle_preserves_nested_paths_and_omits_links(client, web_service, monkeypatch):
+    import io
+    import zipfile
+    from pathlib import Path
+
+    directory = web_service.config.output_dir / "exports" / "batch"
+    for section in ("first", "second", "linked"):
+        (directory / section).mkdir(parents=True)
+        (directory / section / "note.txt").write_text("fixture", encoding="utf-8")
+    normal = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda path: path.name == "linked" or normal(path))
+    assert client.get("/exports/file/batch/linked/note.txt").status_code == 404
+    res = client.get("/exports/bundle/batch")
+    assert res.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(res.content)) as archive:
+        assert sorted(archive.namelist()) == ["batch/first/note.txt", "batch/second/note.txt"]

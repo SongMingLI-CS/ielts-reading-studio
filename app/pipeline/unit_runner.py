@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -60,6 +61,7 @@ class UnitRunner:
         question_validator: Callable[..., QualityReport] = validate_questions,
         after_stage: Callable[[str], None] | None = None,
         question_index: QuestionIndex | None = None,
+        sync_index: Callable[[QuestionIndex], None] | None = None,
     ) -> None:
         self.config = config
         self.repository = repository
@@ -71,6 +73,7 @@ class UnitRunner:
         self.question_validator = question_validator
         self.after_stage = after_stage
         self.question_index = question_index
+        self.sync_index = sync_index
 
     def run(self, unit_id: str, *, job_id: str | None = None) -> UnitRunResult:
         try:
@@ -166,7 +169,7 @@ class UnitRunner:
                     prompt_version=getattr(
                         self.examiner, "review_prompt_version", unit.prompt_version
                     ),
-                    parameters={"passage": passage.model_dump(mode="json")},
+                    parameters={"passage": passage.model_dump(mode="json"), "brief": brief.model_dump(mode="json")},
                     invoke=lambda passage=passage: self.examiner.review_passage(
                         unit, brief, source_text, passage
                     ),
@@ -199,6 +202,7 @@ class UnitRunner:
                 ),
                 parameters={
                     "passage": passage.model_dump(mode="json"),
+                    "brief": brief.model_dump(mode="json"),
                     "issues": issues,
                 },
                 invoke=lambda passage=passage, issues=issues: (
@@ -230,19 +234,29 @@ class UnitRunner:
 
         examiner_revisions = 0
         while True:
-            question_report = self.question_validator(
-                passage,
-                groups,
-                expected_total=question_total(unit.difficulty),
-                existing_questions=self._existing_stems(unit.id),
-                unit_id=unit.id,
-            )
-            self.store.write_json(
-                f"reports/{unit.id}/question-validation-{examiner_revisions}.json",
-                question_report,
-            )
-            if question_report.passed:
-                break
+            # Two workers can finish generation together. Validate against committed
+            # packages under one advisory lock, never held across a provider call.
+            gate = self.store.question_gate() if self.question_index is not None else nullcontext()
+            with gate:
+                if self.question_index is not None and self.sync_index:
+                    self.sync_index(self.question_index)
+                question_report = self.question_validator(
+                    passage,
+                    groups,
+                    expected_total=question_total(unit.difficulty),
+                    existing_questions=self._existing_stems(unit.id),
+                    unit_id=unit.id,
+                    duplicate_threshold=self.config.question_duplicate_threshold,
+                )
+                self.store.write_json(
+                    f"reports/{unit.id}/question-validation-{examiner_revisions}.json",
+                    question_report,
+                )
+                if question_report.passed:
+                    return self._complete(
+                        unit, brief, passage, groups, passage_report, question_report,
+                        author_revisions, examiner_revisions,
+                    )
             if examiner_revisions >= self.config.examiner_revision_limit:
                 self._move(unit.id, UnitStatus.NEEDS_REVIEW)
                 self._write_failure(
@@ -274,6 +288,8 @@ class UnitRunner:
                     self.examiner, "assessment_prompt_version", unit.prompt_version
                 ),
                 parameters={
+                    "groups": _encode_groups(groups),
+                    "passage": passage.model_dump(mode="json"),
                     "failed_group_ids": failed_group_ids,
                     "issues": issue_payloads,
                 },
@@ -291,6 +307,11 @@ class UnitRunner:
             )
             self._move(unit.id, UnitStatus.VALIDATING)
 
+    def _complete(
+        self, unit: GenerationUnit, brief: SourceBrief, passage: ReadingPassage,
+        groups: list[QuestionGroup], passage_report: QualityReport,
+        question_report: QualityReport, author_revisions: int, examiner_revisions: int,
+    ) -> UnitRunResult:
         final_report = QualityReport(
             passed=True,
             source_coverage=passage_report.source_coverage,
@@ -308,10 +329,9 @@ class UnitRunner:
             usage_records=self.repository.list_usage_records(unit.id),
         )
         self.store.write_package(unit.id, package)
-        if self.question_index is not None:
-            # 完成的篇目立刻进入索引，同批后续单元就能查到它，避免批内自我重复。
-            self.question_index.add_package(package)
         self._move(unit.id, UnitStatus.COMPLETED)
+        if self.question_index is not None:
+            self.question_index.add_package(package)
         return UnitRunResult(
             unit_id=unit.id,
             status=UnitStatus.COMPLETED,
@@ -363,11 +383,14 @@ class UnitRunner:
         )
         previous_result = getattr(owner, "last_result", None)
         try:
-            value = invoke()
+            try:
+                value = invoke()
+            finally:
+                # The provider can bill a response that later fails schema validation.
+                result = getattr(owner, "last_result", None)
+                if isinstance(result, ModelResult) and result is not previous_result:
+                    self._record_model_result(unit.id, job_id, stage, attempt, result)
             payload = encode(value)
-            result = getattr(owner, "last_result", None)
-            if isinstance(result, ModelResult) and result is not previous_result:
-                self._record_model_result(unit.id, job_id, stage, attempt, result)
             artifact = self.store.write_stage_payload(unit.id, stage, attempt, payload)
             committed = self.repository.complete_stage_attempt(
                 unit.id,

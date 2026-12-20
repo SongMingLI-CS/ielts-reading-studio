@@ -1,5 +1,5 @@
+from app.grading import _matches, _option_variants
 from app.models import QuestionType
-from app.web.routes_practice import _matches, _option_variants
 
 
 def test_practice_page_does_not_render_answer_key(client, completed_unit):
@@ -17,7 +17,7 @@ def test_practice_page_does_not_render_answer_key(client, completed_unit):
     assert 'aria-controls="reading-pane answer-pane"' in response.text
     assert 'aria-valuenow="53"' in response.text
     assert 'src="/static/request.js?v=1"' in response.text
-    assert 'src="/static/practice.js?v=7"' in response.text
+    assert 'src="/static/practice.js?v=8"' in response.text
 
 
 def test_session_form_can_submit_without_javascript(client, completed_unit):

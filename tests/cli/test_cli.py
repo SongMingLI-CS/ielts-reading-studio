@@ -61,8 +61,14 @@ def test_inspect_reports_unapproved_corpus(tmp_path, monkeypatch):
 
 def test_generate_all_requires_literal_confirmation(tmp_path, monkeypatch):
     config, corpus_id = import_corpus(tmp_path, monkeypatch)
-    service = ReadingStudioService(AppConfig.load(config))
-    service.repository.record_corpus_approval("approval-1", corpus_id, "approved", {"unit_id": "sample"})
+    from app.models import Difficulty
+    from app.planning.units import default_question_types
+    from tests.fixtures.valid_generation import DeterministicProvider
+
+    service = ReadingStudioService(AppConfig.load(config), provider=DeterministicProvider())
+    level = Difficulty.STANDARD
+    sample = service.generate_sample(corpus_id, level, default_question_types(level))
+    service.approve_sample(corpus_id, sample.unit_id)
 
     result = runner.invoke(
         app,

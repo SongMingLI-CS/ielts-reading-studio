@@ -76,9 +76,10 @@ def estimate_run(
         if unit.limited_source:
             limited_source_units += 1
         characters = unit.source_character_count
-        for call in (*GENERATION_CALLS, *optional_calls):
+        for index, call in enumerate((*GENERATION_CALLS, *optional_calls)):
             low, high = token_range(characters * call.source_share)
-            minimum_tokens += low + call.extra_input_tokens + call.output_tokens
+            if index < len(GENERATION_CALLS):
+                minimum_tokens += low + call.extra_input_tokens + call.output_tokens
             maximum_tokens += high + call.extra_input_tokens + call.output_tokens
 
     per_unit_minimum = BASE_CALLS
@@ -89,6 +90,7 @@ def estimate_run(
     notes = [
         f"base calls per unit: {BASE_CALLS} (brief, passage, passage review, assessment)",
         f"revision limits: author {author_revisions}, examiner {examiner_revisions}",
+        "planning estimate only: excludes transport retries and unexpected response repairs",
         "pricing unavailable: no per-token prices configured",
     ]
     if limited_source_units:

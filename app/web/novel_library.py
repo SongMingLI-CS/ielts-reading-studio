@@ -134,7 +134,7 @@ def set_active_book(service: ReadingStudioService, book_id: str) -> None:
 def generated_chapters(service: ReadingStudioService, book_id: str) -> int:
     """这本书已经产出 html 的章节数（以索引与文件同时存在为准）。"""
 
-    book = book_paths(service, book_id, str(_extension_of(book_entry(service, book_id) or {})))
+    book = book_paths(service, book_id)
     entries = read_json(book.output / "index_entries.json", [])
     if not isinstance(entries, list):
         return 0
@@ -143,6 +143,7 @@ def generated_chapters(service: ReadingStudioService, book_id: str) -> int:
         for item in entries
         if isinstance(item, list)
         and len(item) == 2
+        and str(item[0]).isascii() and str(item[0]).isdecimal() and len(str(item[0])) <= 10
         and (book.output / "html" / f"第{int(item[0]):04d}章.html").is_file()
     )
 

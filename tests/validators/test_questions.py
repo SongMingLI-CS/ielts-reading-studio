@@ -211,3 +211,15 @@ def test_duplicate_group_types_are_rejected(valid_passage):
     second.questions[0].number = 2
     report = validate_questions(valid_passage, [first, second], expected_total=2)
     assert "question_group_types_duplicate" in report.codes
+
+
+def test_cross_unit_gate_respects_selected_threshold(valid_passage):
+    from app.validators.similarity import QuestionStem
+
+    prompt = "Local farmers protect alpine ecosystems during dry months"
+    groups = [group(QuestionType.SHORT_ANSWER, [question(1, prompt=prompt, answer="water")], word_limit=2)]
+    older = QuestionStem(unit_id="older", number=4, group_type="short_answer",
+                         prompt=prompt + " annually")
+    for threshold, blocked in [(0.7, True), (1.0, False)]:
+        result = validate_questions(valid_passage, groups, 1, [older], duplicate_threshold=threshold)
+        assert ("question_duplicate_of_existing" in result.codes) is blocked

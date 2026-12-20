@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -9,7 +10,6 @@ from pathlib import Path
 from ielts_novel.storage.atomic import atomic_write_text
 
 _STORE_LOCK = threading.Lock()
-_RECOVERED: set[str] = set()
 
 
 class ProgressStore:
@@ -18,7 +18,7 @@ class ProgressStore:
         self.snapshot_path = Path(snapshot_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(self.db_path, timeout=30)
-        key = str(self.db_path.resolve())
+        self._claims = {}
         with _STORE_LOCK:
             self.connection.execute("PRAGMA busy_timeout=30000")
             self.connection.execute("PRAGMA journal_mode=WAL")
@@ -31,28 +31,55 @@ class ProgressStore:
                     updated_at TEXT NOT NULL
                 )"""
             )
-            # Crash recovery must run once per process: resetting inside every new store would
-            # clear the claim of chapters that another worker is currently processing.
-            if key not in _RECOVERED:
-                self.connection.execute("UPDATE chapter_progress SET status='pending' WHERE status='running'")
-                _RECOVERED.add(key)
             self.connection.commit()
 
+    def _lock(self, chapter_id: int):
+        # OS locks disappear on process death. Another live process keeps its claim.
+        folder = self.db_path.parent / f".{self.db_path.name}.claims"
+        folder.mkdir(parents=True, exist_ok=True)
+        handle = (folder / f"{int(chapter_id)}.lock").open("a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return None
+        return handle
+
+    def _release(self, chapter_id: int):
+        handle = self._claims.pop(chapter_id, None)
+        if handle is not None:
+            handle.close()
+
     def claim(self, chapter_id: int, *, allow_failed: bool = True) -> bool:
-        now = datetime.now(UTC).isoformat()
-        with self.connection:
-            row = self.connection.execute("SELECT status FROM chapter_progress WHERE chapter_id=?", (chapter_id,)).fetchone()
-            if row and row[0] == "completed":
+        if chapter_id in self._claims:
+            return False
+        handle = self._lock(chapter_id)
+        if handle is None:
+            return False
+        self._claims[chapter_id] = handle
+        try:
+            with self.connection:
+                updated = self.connection.execute(
+                    "INSERT INTO chapter_progress(chapter_id,status,updated_at) VALUES(?, 'running', ?) "
+                    "ON CONFLICT(chapter_id) DO UPDATE SET status='running', error_type=NULL, "
+                    "updated_at=excluded.updated_at WHERE chapter_progress.status <> 'completed' "
+                    "AND (? OR chapter_progress.status <> 'failed')",
+                    (chapter_id, datetime.now(UTC).isoformat(), int(allow_failed)),
+                )
+            if updated.rowcount != 1:
+                self._release(chapter_id)
                 return False
-            if row and row[0] == "failed" and not allow_failed:
-                return False
-            self.connection.execute(
-                "INSERT INTO chapter_progress(chapter_id,status,updated_at) VALUES(?, 'running', ?) "
-                "ON CONFLICT(chapter_id) DO UPDATE SET status='running', error_type=NULL, updated_at=excluded.updated_at",
-                (chapter_id, now),
-            )
-        self._snapshot()
-        return True
+            self._snapshot()
+            return True
+        except BaseException:
+            self._release(chapter_id)
+            raise
 
     def complete(self, chapter_id: int, inserted_count: int = 0) -> None:
         self._set(chapter_id, "completed", inserted_count, None)
@@ -61,6 +88,8 @@ class ProgressStore:
         self._set(chapter_id, "failed", 0, error_type)
 
     def _set(self, chapter_id: int, status: str, inserted_count: int, error_type: str | None) -> None:
+        if chapter_id not in self._claims:
+            raise RuntimeError("chapter has not been claimed by this store")
         now = datetime.now(UTC).isoformat()
         with self.connection:
             self.connection.execute(
@@ -68,6 +97,7 @@ class ProgressStore:
                 "ON CONFLICT(chapter_id) DO UPDATE SET status=excluded.status, inserted_count=excluded.inserted_count, error_type=excluded.error_type, updated_at=excluded.updated_at",
                 (chapter_id, status, inserted_count, error_type, now),
             )
+        self._release(chapter_id)
         self._snapshot()
 
     def _ids(self, status: str) -> list[int]:
@@ -96,6 +126,8 @@ class ProgressStore:
             )
 
     def close(self) -> None:
+        for chapter_id in list(self._claims):
+            self._release(chapter_id)
         self.connection.close()
 
 

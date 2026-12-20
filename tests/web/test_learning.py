@@ -479,3 +479,60 @@ def test_collection_import_failure_never_saves_partial_docs(
     assert (
         client.post("/learn/collection", data={"topic": "unknown"}).status_code == 422
     )
+
+
+@pytest.mark.parametrize("kind", ["guide", "vocabulary"])
+def test_two_requests_share_one_learning_generation(web_service, kind):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+
+    service, doc = save(web_service)
+    barrier = Barrier(2)
+    calls = []
+    second_call = Event()
+    other_request = LearningService(web_service)
+
+    def complete(request):
+        calls.append(request.stage)
+        if len(calls) > 1:
+            second_call.set()
+        second_call.wait(timeout=0.4)
+        return ModelResult(payload=guide_payload() if kind == "guide" else vocabulary_payload(), raw_text="{}")
+
+    def request(instance):
+        barrier.wait(timeout=5)
+        return getattr(instance, "generate_" + kind)(doc.id, doc.sections[0].id)
+
+    web_service._provider = SimpleNamespace(complete_json=complete)
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(request, (service, other_request))
+    assert a == b
+    assert len(calls) == 1
+
+
+def test_progress_changes_are_merged_under_write_lock(web_service):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    service, doc = save(web_service)
+    barrier = Barrier(6)
+    sid = doc.sections[0].id
+
+    def write_part(k):
+        barrier.wait(timeout=5)
+        service.update_progress(doc.id, sid, {f"marker{k}": k})
+
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(write_part, range(6)))
+    assert service.progress(doc.id)[sid] == {f"marker{k}": k for k in range(6)}
+
+
+def test_provider_routes_have_precise_task_limits(web_service):
+    from app.security.settings import TASK_BUCKET, build_security_runtime
+
+    runtime = build_security_runtime(web_service.config, web_service.database)
+    for path in ("/api/learn/doc/part/guide", "/api/learn/doc/part/vocabulary/", "/api/scholar/import"):
+        assert runtime.policy_for_path("POST", path)[0] == TASK_BUCKET
+        assert runtime.policy_for_path("GET", path) is None
+    for path in ("/api/learn/d/s/progress", "/api/learn/d/s/quiz", "/somewhere/vocabulary"):
+        assert runtime.policy_for_path("POST", path) is None

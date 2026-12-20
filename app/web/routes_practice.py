@@ -4,7 +4,6 @@ import csv
 import io
 import re
 import time
-import unicodedata
 from datetime import UTC, datetime
 from math import ceil
 from typing import Annotated, Any
@@ -13,14 +12,22 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Form, HTTPException
 from fastapi.responses import RedirectResponse, Response
+from pydantic import ValidationError
 from starlette.requests import Request
 
+from app.grading import (
+    _leading_token,
+    _multiple_choice_count,
+    mark,
+    marking_key,
+)
 from app.models import (
     QuestionType,
     ReadingPackage,
     UnitStatus,
 )
 from app.pipeline.service import ReadingStudioService
+from app.storage.repositories import PackageUnavailable, package_digest, review_blocks
 from app.vocabulary import due_rows, study_rows, tracked_rows
 
 from .dependencies import get_service
@@ -59,7 +66,6 @@ QUESTION_TYPE_LABELS: dict[QuestionType, str] = {
     QuestionType.SUMMARY_COMPLETION: "Summary completion",
     QuestionType.SHORT_ANSWER: "Short answer",
 }
-OPTION_PREFIX = re.compile(r"^\s*([A-Za-z]{1,4}|\d{1,2})\s*[.)、]\s*")
 
 
 @router.get("/practice")
@@ -92,6 +98,7 @@ def practice_library_context(
 
     items = []
     attempts = service.repository.list_practice_attempts()
+    samples = {s["unit_id"]: s for s in service.repository.list_review_samples()}
     attempts_by_unit: dict[str, list[dict]] = {}
     for attempt in attempts:
         attempts_by_unit.setdefault(attempt["unit_id"], []).append(attempt)
@@ -110,6 +117,10 @@ def practice_library_context(
             drafts = [
                 attempt for attempt in unit_attempts if attempt["status"] == "in_progress"
             ]
+            if review_blocks(samples.get(unit.id), package_digest(package)) and not drafts:
+                continue
+            if drafts:
+                package = _attempt_package(service, unit.id, drafts[0])
             scored = [attempt for attempt in submitted if attempt["total"]]
             best = (
                 max(
@@ -265,6 +276,7 @@ def practice_history(
             "passages": passages,
             "summary": summary,
             "type_stats": _type_accuracy(rows),
+            "has_reconstructions": any("results" not in row["attempt"]["payload"] for row in rows),
         },
     )
 
@@ -386,12 +398,12 @@ def review_tab_counts(service: ReadingStudioService) -> dict[str, int]:
 def mistake_items(service: ReadingStudioService) -> list[dict[str, Any]]:
     """每一道做错过的题，按"错得最多"排序；错误次数与最后出现时间都带上。"""
     rows = _scored_attempts(service)
-    wrong: dict[tuple[str, int], dict[str, Any]] = {}
+    wrong: dict[tuple[str, str, int], dict[str, Any]] = {}
     for row in rows:  # newest first, so the first sighting is the latest attempt
         for result in row["results"]:
             if result.correct:
                 continue
-            key = (row["unit"].id, result.number)
+            key = (row["unit"].id, row["attempt"]["payload"].get("package_version", ""), result.number)
             entry = wrong.get(key)
             if entry is None:
                 wrong[key] = {
@@ -713,7 +725,6 @@ def practice_session(
     mode: str | None = None,
     attempt: str | None = None,
 ):
-    package = _completed_package(service, unit_id)
     attempts = service.repository.list_practice_attempts(unit_id)
     latest_draft = next((item for item in attempts if item["status"] == "in_progress"), None)
     mode = mode if mode in {"study", "exam"} else (
@@ -730,6 +741,7 @@ def practice_session(
         chosen = None
     draft = chosen or next((item for item in attempts
         if item["status"] == "in_progress" and item["payload"].get("mode", "study") == mode), None)
+    package = _attempt_package(service, unit_id, draft if not fresh else None)
     if draft and not fresh:
         draft = _transition(service, package, draft["id"], "state")
         if draft["status"] == "submitted":
@@ -753,6 +765,7 @@ def practice_session(
             "package": package,
             "attempt_id": attempt_id,
             "form_attempt_id": attempt_id or uuid4().hex,
+            "package_version": package_digest(package),
             "saved_answers": saved_answers,
             "resume_seconds": resume_seconds,
             "paragraph_labels": [
@@ -776,7 +789,7 @@ def _scored_attempts(
 ) -> list[dict[str, Any]]:
     """Submitted attempts with their package and per-question results, newest first."""
     units: dict[str, Any] = {}
-    packages: dict[str, Any] = {}
+    packages: dict[tuple[str, str], Any] = {}
     rows: list[dict[str, Any]] = []
     for attempt in service.repository.list_practice_attempts():
         if attempt["status"] != status:
@@ -787,17 +800,17 @@ def _scored_attempts(
         unit = units[unit_id]
         if unit is None or unit.status != UnitStatus.COMPLETED:
             continue
-        if unit_id not in packages:
+        key = unit_id, attempt["payload"].get("package_version", "")
+        if key not in packages:
             try:
-                packages[unit_id] = service.load_package(unit_id)
-            except (FileNotFoundError, ValueError):
-                packages[unit_id] = None
-        package = packages[unit_id]
+                packages[key] = _attempt_package(service, unit_id, attempt)
+            except (FileNotFoundError, ValueError, HTTPException):
+                packages[key] = None
+        package = packages[key]
         if package is None:
             continue
-        answers = attempt["payload"].get("answers") or {}
-        results, correct = _score_submission(package, answers)
-        total = len(results)
+        results, recomputed = _attempt_results(package, attempt)
+        correct, total = _attempt_totals(attempt, recomputed, len(results))
         rows.append(
             {
                 "attempt": attempt,
@@ -850,16 +863,53 @@ def _type_accuracy(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def _multiple_choice_count(instructions: str) -> int:
-    match = re.search(r"(?i)choose\s+(two|three|2|3)\b", instructions)
-    return {"two": 2, "three": 3, "2": 2, "3": 3}.get(match.group(1).lower(), 1) if match else 1
-
-
 def _display_instructions(group) -> str:
     """Correct stale printed ranges from actual question numbers, display only."""
     first, last = group.questions[0].number, group.questions[-1].number
     return re.sub(r"(?i)(boxes|questions)\s+\d+\s*[–−-]\s*\d+",
                   lambda match: f"{match.group(1)} {first}–{last}", group.instructions)
+
+
+def _attempt_package(service, unit_id: str, attempt: dict | None):
+    if attempt and attempt["unit_id"] != unit_id:
+        raise HTTPException(409, "Attempt belongs to another passage")
+    version = attempt and attempt["payload"].get("package_version")
+    if version:
+        try:
+            encoded = service.repository.practice_snapshot(unit_id, version)
+            return ReadingPackage.model_validate_json(encoded)
+        except ValueError as exc:
+            raise HTTPException(409, "原题包快照不可用，请先恢复备份") from exc
+    package = _completed_package(service, unit_id)
+    if attempt is None and review_blocks(
+        service.repository.get_review_sample(unit_id), package_digest(package)
+    ):
+        raise HTTPException(409, "题包正在复核，暂不开放新练习")
+    return package
+
+
+def _requested_package(service, unit_id: str, attempt_id: str | None, expected: str | None = None):
+    attempt = service.repository.get_practice_attempt(attempt_id) if attempt_id else None
+    package = _attempt_package(service, unit_id, attempt)
+    if expected and expected != package_digest(package):
+        raise HTTPException(409, "题包已更新，请刷新后作答")
+    return package
+
+
+def _attempt_results(package, attempt):
+    payload = attempt["payload"]
+    if "results" in payload:
+        return [AnswerResult.model_validate(row) for row in payload["results"]], attempt["score"]
+    return _score_submission(package, payload.get("answers") or {})
+
+
+def _attempt_totals(attempt: dict, recalculated: int, count: int) -> tuple[int, int]:
+    """A legacy submission can have a reliable aggregate but no per-answer snapshot."""
+    score, total = attempt.get("score"), attempt.get("total")
+    if (attempt["status"] == "submitted" and type(score) is int and type(total) is int
+            and total > 0 and 0 <= score <= total):
+        return score, total
+    return recalculated, count
 
 
 def _public_state(attempt: dict) -> dict:
@@ -921,23 +971,30 @@ def _transition(service, package, attempt_id, action, submission=None, start=Non
         if submitted:
             results, correct = _score_submission(package, payload.get("answers", {}))
             values.update(score=correct, total=len(results))
+            payload["results"] = [result.model_dump(mode="json") for result in results]
+            payload["grading_version"] = "reading-v2"
             payload["submitted_at"] = now
             payload["timed_out"] = expired
         return values
-    return service.repository.mutate_practice_attempt(attempt_id, package.unit.id, change)
+    try:
+        return service.repository.mutate_practice_attempt(
+            attempt_id, package.unit.id, change, package=package
+        )
+    except PackageUnavailable as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.post("/practice/{unit_id}/start")
 def start_practice(unit_id: str, start: PracticeStart,
                    service: Annotated[ReadingStudioService, Depends(get_service)]):
-    package = _completed_package(service, unit_id)
+    package = _requested_package(service, unit_id, start.attempt_id, start.package_version)
     return _public_state(_transition(service, package, start.attempt_id, "start", start=start))
 
 
 @router.get("/practice/{unit_id}/state/{attempt_id}")
 def practice_state(unit_id: str, attempt_id: str, response: Response,
                    service: Annotated[ReadingStudioService, Depends(get_service)]):
-    package = _completed_package(service, unit_id)
+    package = _requested_package(service, unit_id, attempt_id)
     response.headers["Cache-Control"] = "no-store"
     return _public_state(_transition(service, package, attempt_id, "state"))
 
@@ -945,7 +1002,7 @@ def practice_state(unit_id: str, attempt_id: str, response: Response,
 @router.post("/practice/{unit_id}/save", response_model=PracticeSaveResult)
 def save_practice(unit_id: str, submission: PracticeSubmission,
                   service: Annotated[ReadingStudioService, Depends(get_service)]):
-    package = _completed_package(service, unit_id)
+    package = _requested_package(service, unit_id, submission.attempt_id, submission.package_version)
     attempt = _transition(service, package, submission.attempt_id or uuid4().hex, "save", submission)
     return PracticeSaveResult(**_public_state(attempt))
 
@@ -953,19 +1010,21 @@ def save_practice(unit_id: str, submission: PracticeSubmission,
 @router.post("/practice/{unit_id}/submit")
 async def submit_practice(request: Request, unit_id: str,
                           service: Annotated[ReadingStudioService, Depends(get_service)]):
-    package = _completed_package(service, unit_id)
     submission, is_form = await _read_submission(request)
+    package = _requested_package(service, unit_id, submission.attempt_id, submission.package_version)
     if is_form and (await request.form()).get("mode") == "exam":
         existing = service.repository.get_practice_attempt(submission.attempt_id or "")
         if not existing or existing["payload"].get("mode") != "exam":
             raise HTTPException(409, "请启用 JavaScript 并开始服务器限时训练后交卷")
     attempt = _transition(service, package, submission.attempt_id or uuid4().hex, "submit", submission)
     payload = attempt["payload"]
-    results, correct_count = _score_submission(package, payload.get("answers", {}))
+    results, recomputed = _attempt_results(package, attempt)
+    correct_count, total = _attempt_totals(attempt, recomputed, len(results))
     url = f"/practice/{unit_id}/result/{attempt['id']}"
     if is_form:
         return RedirectResponse(url, status_code=303)
-    return PracticeResult(attempt_id=attempt["id"], correct=correct_count, total=len(results),
+    return PracticeResult(attempt_id=attempt["id"], correct=correct_count, total=total,
+                          reconstructed="results" not in payload,
                           elapsed_seconds=payload.get("elapsed_seconds"), redirect_url=url, results=results)
 
 
@@ -976,16 +1035,16 @@ def practice_result(
     attempt_id: str,
     service: Annotated[ReadingStudioService, Depends(get_service)],
 ):
-    package = _completed_package(service, unit_id)
     attempt = service.repository.get_practice_attempt(attempt_id)
     if attempt is None or attempt["unit_id"] != unit_id:
+        _completed_package(service, unit_id)
         raise HTTPException(status_code=404, detail="Attempt not found")
     if attempt["status"] != "submitted":
         raise HTTPException(409, "Submit this attempt before viewing its answers")
     payload = attempt["payload"]
-    answers = payload.get("answers") or {}
-    results, correct_count = _score_submission(package, answers)
-    total = len(results)
+    package = _attempt_package(service, unit_id, attempt)
+    results, recomputed = _attempt_results(package, attempt)
+    correct_count, total = _attempt_totals(attempt, recomputed, len(results))
     seconds = payload.get("elapsed_seconds")
     elapsed = seconds if isinstance(seconds, int) and seconds > 0 else 0
     return TEMPLATES.TemplateResponse(
@@ -996,6 +1055,8 @@ def practice_result(
             "attempt": attempt,
             "attempt_id": attempt_id,
             "correct": correct_count,
+            "recomputed": recomputed,
+            "recomputed_total": len(results),
             "total": total,
             "accuracy": round(correct_count / total * 100) if total else 0,
             "minutes": elapsed // 60,
@@ -1013,23 +1074,27 @@ def practice_analysis(
     service: Annotated[ReadingStudioService, Depends(get_service)],
     attempt: str | None = None,
 ):
-    package = _completed_package(service, unit_id)
     for active in service.repository.list_practice_attempts(unit_id):
         if active["status"] == "in_progress" and active["payload"].get("mode") == "exam":
-            active = _transition(service, package, active["id"], "state")
+            active = _transition(service, _attempt_package(service, unit_id, active), active["id"], "state")
             if active["status"] != "submitted":
                 raise HTTPException(409, "考试进行中，交卷后才能查看解析")
+    saved = service.repository.get_practice_attempt(attempt) if attempt else None
+    if saved and saved["unit_id"] != unit_id:
+        saved = None
+    if saved:
+        package = _attempt_package(service, unit_id, saved)
+        answers = saved["payload"].get("answers") or {}
+        results, _ = _attempt_results(package, saved)
+    else:
+        package = _completed_package(service, unit_id)
+        answers = None
+        results, _ = _score_submission(package, {})
     evidence_labels = {
         question.evidence_paragraph
         for group in package.question_groups
         for question in group.questions
     }
-    answers: dict[str, Any] | None = None
-    if attempt:
-        saved = service.repository.get_practice_attempt(attempt)
-        if saved is not None and saved["unit_id"] == unit_id:
-            answers = saved["payload"].get("answers") or {}
-    results, _ = _score_submission(package, answers or {})
     return TEMPLATES.TemplateResponse(
         request,
         "practice/analysis.html",
@@ -1038,6 +1103,7 @@ def practice_analysis(
             "evidence_labels": evidence_labels,
             "review": _review_groups(package, results, graded=answers is not None),
             "graded": answers is not None,
+            "reconstructed": bool(saved and "results" not in saved["payload"]),
             "attempt_id": attempt if answers is not None else None,
             "question_type_labels": QUESTION_TYPE_LABELS,
         },
@@ -1059,36 +1125,6 @@ def _completed_package(service: ReadingStudioService, unit_id: str):
     return package
 
 
-def _normalize(value: object) -> str:
-    text = unicodedata.normalize("NFKC", str(value))
-    return " ".join(text.strip().split()).casefold()
-
-
-def _leading_token(option: str) -> str | None:
-    match = OPTION_PREFIX.match(option)
-    return match.group(1).strip() if match else None
-
-
-def _option_variants(options: list[str], answer: str) -> list[str]:
-    """Accept either the option text or its leading label ("viii", "B", ...).
-
-    Matching Headings answers are stored as the heading label while Multiple
-    Choice answers are stored as the full option text, so both spellings must
-    grade as correct whichever one the answering widget submits.
-    """
-    accepted = [answer]
-    normalized_answer = _normalize(answer)
-    for option in options:
-        token = _leading_token(option)
-        if normalized_answer == _normalize(option) or (
-            token is not None and normalized_answer == _normalize(token)
-        ):
-            accepted.append(option)
-            if token:
-                accepted.append(token)
-    return [value for value in dict.fromkeys(accepted) if value]
-
-
 async def _read_submission(request: Request) -> tuple[PracticeSubmission, bool]:
     """Return the submitted answers and whether the body was an HTML form."""
     content_type = request.headers.get("content-type", "")
@@ -1099,7 +1135,10 @@ async def _read_submission(request: Request) -> tuple[PracticeSubmission, bool]:
             raise HTTPException(status_code=422, detail="Invalid JSON body") from exc
         if not isinstance(body, dict):
             raise HTTPException(status_code=422, detail="JSON body must be an object")
-        return PracticeSubmission.model_validate(body), False
+        try:
+            return PracticeSubmission.model_validate(body), False
+        except ValidationError as exc:
+            raise HTTPException(422, "Invalid practice submission") from exc
     form = await request.form()
     answers: dict[str, str | list[str]] = {}
     for key, value in form.multi_items():
@@ -1112,8 +1151,12 @@ async def _read_submission(request: Request) -> tuple[PracticeSubmission, bool]:
                                    else [previous, text] if previous is not None else text)
     elapsed_raw = str(form.get("elapsed_seconds") or "").strip()
     attempt_id = str(form.get("attempt_id") or "").strip()
+    version = str(form.get("package_version") or "").strip()
+    if version and not re.fullmatch("[a-f0-9]{64}", version):
+        raise HTTPException(422, "Invalid package version")
     return (
         PracticeSubmission(
+            package_version=version or None,
             attempt_id=attempt_id[:100] or None,
             answers=answers,
             elapsed_seconds=int(elapsed_raw) if elapsed_raw.isdigit() else None,
@@ -1132,11 +1175,7 @@ def _score_submission(
     for group in package.question_groups:
         for question in group.questions:
             submitted = answers.get(str(question.number), "")
-            accepted = [
-                *_option_variants(group.options, question.answer),
-                *question.acceptable_answers,
-            ]
-            correct = _matches(submitted, accepted, group.type)
+            correct = mark(submitted, marking_key(group, question))
             correct_count += int(correct)
             results.append(
                 AnswerResult(
@@ -1197,25 +1236,3 @@ def _review_groups(
             }
         )
     return groups
-
-
-def _matches(
-    submitted: str | list[str],
-    accepted: list[str],
-    question_type: QuestionType,
-) -> bool:
-    if question_type == QuestionType.MULTIPLE_CHOICE and isinstance(submitted, list):
-        submitted_set = {_normalize(value) for value in submitted}
-        return any(
-            submitted_set
-            == {
-                _normalize(part)
-                for part in answer.replace(";", ",").split(",")
-                if part.strip()
-            }
-            for answer in accepted
-        )
-    if isinstance(submitted, list):
-        return False
-    normalized = _normalize(submitted)
-    return bool(normalized) and normalized in {_normalize(answer) for answer in accepted}

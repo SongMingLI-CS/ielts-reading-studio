@@ -18,6 +18,7 @@ from app.learning.sources import (
 )
 from app.pipeline.service import ReadingStudioService
 from app.security.budget import BudgetError
+from app.storage.artifacts import GateBusy
 
 from .dependencies import get_service
 from .templating import templates
@@ -224,6 +225,8 @@ def reader(
 def guide(document_id: str, section_id: str, service: Learning):
     try:
         return service.generate_guide(document_id, section_id)
+    except GateBusy as exc:
+        raise HTTPException(409, str(exc), headers={"Retry-After": "5"}) from None
     except KeyError:
         raise HTTPException(404, "文档或章节不存在") from None
     except BudgetError as exc:
@@ -236,6 +239,8 @@ def guide(document_id: str, section_id: str, service: Learning):
 def vocabulary(document_id: str, section_id: str, service: Learning):
     try:
         return service.generate_vocabulary(document_id, section_id)
+    except GateBusy as exc:
+        raise HTTPException(409, str(exc), headers={"Retry-After": "5"}) from None
     except KeyError:
         raise HTTPException(404, "文档或章节不存在") from None
     except ValueError as exc:

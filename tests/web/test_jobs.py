@@ -4,6 +4,7 @@ from pydantic import SecretStr
 
 from app.models import UnitStatus
 from app.pipeline.queue import FAILED, NOVEL_KIND
+from app.pipeline.unit_runner import UnitRunResult
 
 
 def test_configuration_page_explains_types_and_the_gate(client, web_service, sample_txt):
@@ -84,6 +85,7 @@ def test_sample_endpoint_queues_work_and_records_the_outcome(
 
     def fake_generate_sample(self, corpus_id, difficulty, question_types):
         calls.append((corpus_id, difficulty.value, [value.value for value in question_types]))
+        return UnitRunResult(unit_id=manifest.units[0].id, status=UnitStatus.COMPLETED)
 
     monkeypatch.setattr(type(web_service), "generate_sample", fake_generate_sample)
     response = client.post(
@@ -473,3 +475,20 @@ def test_units_waiting_for_a_human_are_reachable_under_the_failed_filter(
 
     finished = client.get("/jobs?status=finished")
     assert 'href="/jobs/job-review"' not in finished.text
+
+
+def test_overlarge_batch_never_binds_or_queues_any_units(web_service, sample_txt):
+    import pytest
+
+    from tests.fixtures.valid_generation import DeterministicProvider
+    sample_txt.write_text(sample_txt.read_text("utf8") + "\n第三章 继续\n" + "尾声。" * 300, "utf8")
+    manifest = web_service.import_source(sample_txt)
+    units = web_service.repository.list_units(manifest.corpus.id)
+    assert len(units) >= 3
+    sample = units[0]
+    web_service._provider = DeterministicProvider()
+    web_service.generate_sample(sample.corpus_id, sample.difficulty, sample.question_types)
+    web_service.approve_sample(sample.corpus_id, sample.id)
+    with pytest.raises(ValueError, match="batch_size"):
+        web_service.create_job(sample.corpus_id, [units[1].ordinal, units[2].ordinal], batch_size=1)
+    assert web_service.repository.list_jobs(sample.corpus_id) == []

@@ -7,10 +7,14 @@ record the outcome; the component's existing resume logic does the rest.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from app.storage.artifacts import ArtifactStore
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids an import cycle
     from app.pipeline.service import ReadingStudioService
@@ -20,8 +24,7 @@ COMPONENT_ROOT = Path(__file__).resolve().parents[2] / "components" / "context-n
 
 
 def _write_status(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    ArtifactStore(path.parent).write_json(path.name, payload)
 
 
 def ensure_system_corpus(service: ReadingStudioService) -> str:
@@ -75,7 +78,7 @@ FAILURE_LABELS = {
 FAILURE_HINTS = {
     "billing": (
         "充值或换一个可用的密钥后点「重试失败章节」：只跑失败的那几章，已完成的章节不会重跑、"
-        "也不会重复收费。"
+        "恢复前请核对进度和账单，确认重复收费风险。"
     ),
     "authentication": "检查 .env.web 里的 DEEPSEEK_API_KEY 后重试失败章节。",
     "rate_limit": "等几分钟再点「断点继续」或「重试失败章节」。",
@@ -120,27 +123,45 @@ def _read_back_attempt(log_path: Path) -> dict[str, Any]:
     这里把两者都记下来，页面才能区分“跑完了”和“什么都没生成”。
     """
 
-    try:
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-400:]
-    except OSError:
-        return {}
+    with log_path.open("rb") as stream:
+        stream.seek(max(0, log_path.stat().st_size - 512_000))
+        lines = stream.read().decode("utf-8", errors="replace").splitlines()[-400:]
     summary: dict[str, Any] = {}
     for line in reversed(lines):
         stripped = line.strip()
-        if stripped.startswith("{") and '"requested"' in stripped:
-            try:
-                summary = json.loads(stripped)
-            except ValueError:
-                summary = {}
+        if not stripped.startswith("{"):
+            continue
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if "chapter_id" in data and isinstance(data.get("quality"), dict):
+            quality = data["quality"]
+            metrics = quality.get("metrics")
+            if (quality.get("passed") is True and type(data["chapter_id"]) is int
+                    and data["chapter_id"] > 0 and isinstance(metrics, dict)):
+                summary = {"completed": [data["chapter_id"]], "requested": 1, "failed": {},
+                           "inserted_total": metrics.get("inserted_count")}
+            break
+        if "requested" in data:
+            ids = data.get("completed")
+            if (type(data["requested"]) is int and data["requested"] >= 0
+                    and isinstance(ids, list) and all(type(n) is int and n > 0 for n in ids)
+                    and len(ids) == len(set(ids)) and len(ids) <= data["requested"]
+                    and isinstance(data.get("failed"), dict)):
+                summary = data
             break
     completed = summary.get("completed") if isinstance(summary.get("completed"), list) else []
     failed = summary.get("failed") if isinstance(summary.get("failed"), dict) else {}
     reason = ""
     for line in reversed(lines):
         if line.startswith("ERROR:") or "章失败：" in line:
-            reason = line.strip()[:400]
+            reason = _failure_keyword(line) or "组件运行出错，请核对本次任务日志"
             break
     payload: dict[str, Any] = {
+        "chapters_requested": summary.get("requested"),
         "chapters_completed": len(completed),
         "chapters_failed": len(failed),
         "inserted_total": summary.get("inserted_total"),
@@ -160,41 +181,44 @@ def run_novel_job(_service: Any, payload: dict[str, Any]) -> int:
     status_path = Path(payload["status_path"])
     description = str(payload.get("description") or "情境小说生成")
     arguments = [str(value) for value in payload.get("arguments", [])]
-    _write_status(status_path, {"status": "running", "description": description})
+    info = {"run_id": payload.get("run_id"), "description": description}
+    _write_status(status_path, {**info, "status": "running"})
     log_path = status_path.parent / "reports" / "web-generation.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a", encoding="utf-8") as log:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "ielts_novel.cli",
-                *arguments,
-                "--config",
-                str(config_path),
-            ],
-            cwd=COMPONENT_ROOT,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
-    attempt = _read_back_attempt(log_path)
-    status = "completed" if result.returncode == 0 else "failed"
-    if status == "completed" and not attempt.get("chapters_completed"):
+    try:
+        # Never interpret a previous run's tail as this job's output.
+        with tempfile.TemporaryDirectory(prefix="attempt-", dir=log_path.parent) as folder:
+            current = Path(folder) / "generation.log"
+            with current.open("w", encoding="utf-8") as log:
+                result = subprocess.run(
+                    [sys.executable, "-X", "utf8", "-m", "ielts_novel.cli", *arguments,
+                     "--config", str(config_path)],
+                    cwd=COMPONENT_ROOT, stdout=log, stderr=subprocess.STDOUT, check=False,
+                )
+            attempt = _read_back_attempt(current)
+            with current.open("rb") as stream, log_path.open("ab") as archive:
+                shutil.copyfileobj(stream, archive)
+    except Exception:
+        _write_status(status_path, {**info, "status": "failed", "outcome": "failed"})
+        raise
+    requested = attempt["chapters_requested"]
+    if result.returncode or attempt["chapters_failed"]:
+        outcome = "failed"
+    elif requested is None:
+        outcome = "missing_summary"
+    elif requested == 0:
+        outcome = "nothing_pending"
+    elif not attempt["chapters_completed"]:
         outcome = "no_chapters"
+    elif attempt["chapters_completed"] != requested:
+        outcome = "failed"
     else:
-        outcome = "ok" if status == "completed" else "failed"
-    _write_status(
-        status_path,
-        {
-            "status": status,
-            "description": description,
-            "return_code": result.returncode,
-            "outcome": outcome,
-            **attempt,
-        },
-    )
-    if result.returncode != 0:
-        # Let the worker record a structured error code instead of a silent no-op.
-        raise RuntimeError(f"novel component exited with code {result.returncode}")
+        outcome = "ok"
+    success = outcome in {"ok", "nothing_pending"}
+    _write_status(status_path, {
+        **info, **attempt, "status": "completed" if success else "failed",
+        "return_code": result.returncode, "outcome": outcome,
+    })
+    if not success:
+        raise RuntimeError(f"novel component exited with code {result.returncode} ({outcome})")
     return 0

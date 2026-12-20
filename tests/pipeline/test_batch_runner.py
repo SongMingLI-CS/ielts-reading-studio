@@ -10,7 +10,8 @@ from app.pipeline.unit_runner import UnitRunResult
 
 
 class ConcurrentFakeRunner:
-    def __init__(self):
+    def __init__(self, repository):
+        self.repository = repository
         self.lock = threading.Lock()
         self.active = 0
         self.maximum_active = 0
@@ -22,6 +23,7 @@ class ConcurrentFakeRunner:
         time.sleep(0.01)
         with self.lock:
             self.active -= 1
+        assert self.repository.transition(unit_id, UnitStatus.INDEXED, UnitStatus.COMPLETED)
         return UnitRunResult(unit_id=unit_id, status=UnitStatus.COMPLETED)
 
 
@@ -34,7 +36,7 @@ def test_batch_uses_bounded_concurrency_and_completes_job(pipeline_app):
         units.append(changed)
     repository.create_job("job-1", "corpus-1", "queued", {"unit_ids": [value.id for value in units]})
     repository.assign_units_to_job([value.id for value in units], "job-1")
-    fake = ConcurrentFakeRunner()
+    fake = ConcurrentFakeRunner(repository)
 
     summary = BatchRunner(config, repository, store, fake).run("job-1")
 
@@ -47,7 +49,7 @@ def test_paused_job_does_not_claim_units(pipeline_app):
     config, repository, store, unit = pipeline_app
     repository.create_job("job-1", "corpus-1", "paused", {"unit_ids": [unit.id]})
     repository.assign_units_to_job([unit.id], "job-1")
-    fake = ConcurrentFakeRunner()
+    fake = ConcurrentFakeRunner(repository)
 
     summary = BatchRunner(config, repository, store, fake).run("job-1")
 

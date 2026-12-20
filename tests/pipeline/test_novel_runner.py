@@ -6,6 +6,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from app.config import AppConfig
 from app.pipeline.novel_runner import (
     ensure_system_corpus,
@@ -51,6 +53,8 @@ def test_worker_runs_a_novel_job_through_the_component_cli(
 
     def fake_run(command, **kwargs):  # mirrors subprocess.run for this test
         calls.append(command)
+        print('{"chapter_id": 1, "quality": {"passed": true, "metrics": {"inserted_count": 9}}}',
+              file=kwargs["stdout"])
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr("app.pipeline.novel_runner.subprocess.run", fake_run)
@@ -70,7 +74,9 @@ def test_worker_runs_a_novel_job_through_the_component_cli(
     assert finished.kind == NOVEL_KIND
     assert finished.status == "completed"
     assert "-m" in calls[0] and "ielts_novel.cli" in calls[0]
-    assert "completed" in status_path.read_text(encoding="utf-8")
+    report = json.loads(status_path.read_text(encoding="utf-8"))
+    assert (report["status"], report["outcome"]) == ("completed", "ok")
+    assert report["chapters_completed"] == 1 and report["inserted_total"] == 9
 
 
 def test_novel_runner_marks_failures_and_propagates_them(tmp_path: Path, monkeypatch) -> None:
@@ -103,18 +109,19 @@ def test_exit_code_zero_without_chapters_is_recorded_not_hidden(
     status_path = tmp_path / "run_status.json"
     log_path = tmp_path / "reports" / "web-generation.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(
+    output = (
         "总章节数 1 | 已完成 0\n"
         "ERROR: 分块合并后的章节质量检查失败：density_too_low\n"
-        '{"requested": 1, "completed": [], "failed": {}, "inserted_total": 0}\n',
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(
-        "app.pipeline.novel_runner.subprocess.run",
-        lambda command, **kwargs: subprocess.CompletedProcess(command, 0),
+        '{"requested": 1, "completed": [], "failed": {}, "inserted_total": 0}\n'
     )
 
-    assert (
+    def emit(command, **kwargs):
+        kwargs["stdout"].write(output)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("app.pipeline.novel_runner.subprocess.run", emit)
+
+    with pytest.raises(RuntimeError, match="no_chapters"):
         run_novel_job(
             None,
             {
@@ -124,11 +131,10 @@ def test_exit_code_zero_without_chapters_is_recorded_not_hidden(
                 "description": "第 1 章样章",
             },
         )
-        == 0
-    )
 
     payload = json.loads(status_path.read_text(encoding="utf-8"))
-    assert payload["status"] == "completed"  # 进程本身没崩
+    assert payload["return_code"] == 0
+    assert payload["status"] == "failed"  # 进程返回成功不代表有可交付章节
     assert payload["outcome"] == "no_chapters"  # 但没有任何章节产出
     assert payload["chapters_completed"] == 0
     assert "density_too_low" in payload["failure_reason"]
@@ -144,17 +150,18 @@ def test_billing_failures_explain_the_balance_and_the_retry_path(
     status_path = tmp_path / "run_status.json"
     log_path = tmp_path / "reports" / "web-generation.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(
+    output = (
         "第 6 章失败：billing（连续失败 1）\n第 7 章失败：billing（连续失败 2）\n"
         "连续 5 章失败，已停止批处理\n"
         '{"requested": 20, "completed": [1, 2, 4, 5], "failed": {"6": "billing", "7": "billing"},'
-        ' "inserted_total": 745}\n',
-        encoding="utf-8",
+        ' "inserted_total": 745}\n'
     )
-    monkeypatch.setattr(
-        "app.pipeline.novel_runner.subprocess.run",
-        lambda command, **kwargs: subprocess.CompletedProcess(command, 1),
-    )
+
+    def emit(command, **kwargs):
+        kwargs["stdout"].write(output)
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr("app.pipeline.novel_runner.subprocess.run", emit)
 
     try:
         run_novel_job(
@@ -198,15 +205,16 @@ def test_latest_run_in_the_append_only_log_decides_the_outcome(
     status_path = tmp_path / "run_status.json"
     log_path = tmp_path / "reports" / "web-generation.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(
-        "ERROR: 分块合并后的章节质量检查失败：density_too_low\n"  # 上一轮留下的
-        '{"requested": 2, "completed": [1, 2], "failed": {}, "inserted_total": 40}\n',
-        encoding="utf-8",
+    log_path.write_text("ERROR: density_too_low\n", encoding="utf8")
+    output = (
+        '{"requested": 2, "completed": [1, 2], "failed": {}, "inserted_total": 40}\n'
     )
-    monkeypatch.setattr(
-        "app.pipeline.novel_runner.subprocess.run",
-        lambda command, **kwargs: subprocess.CompletedProcess(command, 0),
-    )
+
+    def emit(command, **kwargs):
+        kwargs["stdout"].write(output)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("app.pipeline.novel_runner.subprocess.run", emit)
 
     run_novel_job(
         None,
@@ -221,3 +229,42 @@ def test_latest_run_in_the_append_only_log_decides_the_outcome(
     assert payload["outcome"] == "ok"
     assert payload["chapters_completed"] == 2
     assert payload["inserted_total"] == 40
+    assert not payload["failure_reason"]
+
+
+def test_unreported_run_never_reuses_last_summary(tmp_path, monkeypatch):
+    path = tmp_path / "run_status.json"
+    log = tmp_path / "reports" / "web-generation.log"
+    log.parent.mkdir()
+    log.write_text('{"requested": 1, "completed": [1], "failed": {}}\n', encoding="utf8")
+    monkeypatch.setattr("app.pipeline.novel_runner.subprocess.run",
+                        lambda command, **kwargs: subprocess.CompletedProcess(command, 0))
+    with pytest.raises(RuntimeError, match="summary"):
+        run_novel_job(None, {"config_path": str(tmp_path / "config.yaml"), "status_path": str(path),
+                             "run_id": "current"})
+    state = json.loads(path.read_text("utf8"))
+    assert state["run_id"] == "current" and state["outcome"] == "missing_summary"
+    assert state["status"] == "failed" and state["chapters_completed"] == 0
+
+
+@pytest.mark.parametrize(("report", "success"), [
+    ({"requested": 0, "completed": [], "failed": {}}, True),
+    ({"requested": 2, "completed": [1], "failed": {}}, False),
+    ({"requested": 2, "completed": [1, 1], "failed": {}}, False),
+    ({"chapter_id": 10, "quality": {"passed": False, "metrics": {}}}, False),
+])
+def test_runner_normalizes_real_cli_shapes(tmp_path, monkeypatch, report, success):
+    def child(command, **kwargs):
+        print(json.dumps(report), file=kwargs["stdout"])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("app.pipeline.novel_runner.subprocess.run", child)
+    path = tmp_path / "run_status.json"
+    payload = {"config_path": str(tmp_path / "c.yaml"), "status_path": str(path)}
+    if success:
+        assert run_novel_job(None, payload) == 0
+        assert json.loads(path.read_text("utf8"))["outcome"] == "nothing_pending"
+    else:
+        with pytest.raises(RuntimeError):
+            run_novel_job(None, payload)
+        assert json.loads(path.read_text("utf8"))["status"] == "failed"

@@ -214,3 +214,56 @@ def test_counts_report_every_status_including_the_active_subset(tmp_path: Path) 
     assert counts == {"queued": 1, "paused": 1, "running": 1}
     # Only queued + running jobs will spend tokens, and that is the number the cap uses.
     assert queue.running_count() == 2
+
+
+def test_blocked_job_keeps_its_lease_until_in_flight_work_stops(tmp_path):
+    from app.storage.repositories import Repository
+
+    queue, db = make_queue(tmp_path)
+    queue.enqueue(corpus_id="corpus-1", payload={}, job_id="job-1")
+    job = queue.claim("worker")
+    assert Repository(db).update_job(job.id, status="blocked", expected="running")
+    assert queue.heartbeat(job.id, "worker", attempt=job.attempts)
+    assert not queue.resume(job.id)
+    assert queue.release(job.id, "worker", attempt=job.attempts)
+    assert queue.resume(job.id)
+
+
+def test_atomic_capacity_and_status_path_ownership(tmp_path):
+    import pytest
+
+    from app.pipeline.queue import NOVEL_KIND, SAMPLE_KIND, QueueLimitError
+
+    queue, _ = make_queue(tmp_path)
+    payload = {"status_path": "one/run_status.json"}
+    same = {"corpus_id": "corpus-1", "kind": NOVEL_KIND, "payload": payload,
+            "idempotency_key": "key-a", "active_limit": 1, "exclusive_output": True}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        winners = list(pool.map(lambda _: queue.enqueue(**same), range(6)))
+    first = winners[0]
+    assert len({job.id for job in winners}) == 1
+    with pytest.raises(QueueLimitError):
+        queue.enqueue(**{**same, "idempotency_key": "key-b", "active_limit": 2})
+    with pytest.raises(QueueLimitError):
+        queue.enqueue(corpus_id="corpus-1", kind=SAMPLE_KIND, active_limit=1)
+    assert queue.cancel(first.id)
+    second = queue.enqueue(**same)
+    assert second.id != first.id
+    assert queue.latest_for_output(NOVEL_KIND, payload["status_path"]).id == second.id
+    assert queue.latest_for_output(NOVEL_KIND, "other/run_status.json") is None
+
+
+def test_paused_job_reserves_its_output_but_rechecks_capacity(tmp_path):
+    import pytest
+
+    from app.pipeline.queue import QueueLimitError
+
+    queue, _ = make_queue(tmp_path)
+    first = queue.enqueue(corpus_id="corpus-1", active_limit=1)
+    assert queue.request_pause(first.id)
+    second = queue.enqueue(corpus_id="corpus-1", active_limit=1)
+    with pytest.raises(QueueLimitError):
+        queue.resume(first.id, active_limit=1)
+    assert queue.get(first.id).status == PAUSED
+    assert queue.cancel(second.id)
+    assert queue.resume(first.id, active_limit=1)

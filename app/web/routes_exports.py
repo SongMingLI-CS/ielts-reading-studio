@@ -56,26 +56,57 @@ def _relative_export_path(service: ReadingStudioService, path: Path) -> str:
     return path.relative_to(_exports_root(service)).as_posix()
 
 
+def _linked(path: Path) -> bool:
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
 def _resolve_export(service: ReadingStudioService, relative: str) -> Path:
-    """Resolve a download target, refusing anything outside output/exports."""
-    root = _exports_root(service).resolve()
-    candidate = (root / relative).resolve()
-    if candidate == root or not str(candidate).startswith(str(root)):
-        raise HTTPException(status_code=404, detail="Export not found")
-    if not candidate.is_file():
-        raise HTTPException(status_code=404, detail="Export not found")
-    return candidate
+    """Accept only ordinary files below the export root, with no link components."""
+    root = _exports_root(service)
+    part = Path(relative)
+    missing = HTTPException(status_code=404, detail="Export not found")
+    if not part.parts or part.anchor or ".." in part.parts or ":" in relative:
+        raise missing
+    try:
+        if _linked(root):
+            raise missing
+        base = root.resolve(strict=True)
+        current = base
+        for name in part.parts:
+            current = current / name
+            if _linked(current):
+                raise missing
+        candidate = current.resolve(strict=True)
+        if not candidate.is_relative_to(base) or not candidate.is_file():
+            raise missing
+        return candidate
+    except (OSError, ValueError, RuntimeError):
+        raise missing from None
+
+
+def _batch_files(service: ReadingStudioService, directory: Path) -> list[Path]:
+    files: list[Path] = []
+    for folder, dirs, names in os.walk(directory, followlinks=False):
+        dirs[:] = [name for name in dirs if not _linked(Path(folder) / name)]
+        for name in names:
+            path = Path(folder) / name
+            try:
+                _resolve_export(service, _relative_export_path(service, path))
+            except HTTPException:
+                continue
+            files.append(path)
+    return sorted(files)
 
 
 def _export_batches(service: ReadingStudioService) -> list[dict[str, Any]]:
     root = _exports_root(service)
-    if not root.is_dir():
+    if _linked(root) or not root.is_dir():
         return []
     batches: list[dict[str, Any]] = []
     for directory in sorted(root.iterdir(), reverse=True):
-        if not directory.is_dir():
+        if _linked(directory) or not directory.is_dir():
             continue
-        files = [path for path in sorted(directory.rglob("*")) if path.is_file()]
+        files = _batch_files(service, directory)
         if not files:
             continue
         batches.append(
@@ -114,8 +145,9 @@ def _completed_rows(service: ReadingStudioService) -> list[dict[str, Any]]:
                 "passed": None,
             }
             try:
-                package = service.load_package(unit.id)
+                package = service.deliverable_package(unit.id)
             except (FileNotFoundError, ValueError):
+                row["passed"] = False
                 rows.append(row)
                 continue
             row.update(
@@ -170,7 +202,7 @@ def create_exports(
             status_code=409, detail="Only completed units can be exported"
         )
     try:
-        packages = [service.load_package(unit_id) for unit_id in unit_ids]
+        packages = [service.deliverable_package(unit_id) for unit_id in unit_ids]
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if any(not package.quality_report.passed for package in packages):
@@ -208,19 +240,28 @@ def download_export_batch(
     batch: str,
     service: Annotated[ReadingStudioService, Depends(get_service)],
 ):
-    root = _exports_root(service).resolve()
-    directory = (root / Path(batch).name).resolve()
-    if not directory.is_dir() or directory.parent != root:
+    root = _exports_root(service)
+    directory = root / batch
+    if (
+        not batch or Path(batch).name != batch or batch in {".", ".."} or ":" in batch
+        or _linked(root) or _linked(directory) or not directory.is_dir()
+        or directory.resolve().parent != root.resolve()
+    ):
         raise HTTPException(status_code=404, detail="Export batch not found")
-    files = [path for path in sorted(directory.rglob("*")) if path.is_file()]
+    files = _batch_files(service, directory)
     if not files:
         raise HTTPException(status_code=404, detail="Export batch is empty")
     handle, name = tempfile.mkstemp(prefix="ielts-export-", suffix=".zip")
     os.close(handle)
     archive_path = Path(name)
-    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
-        for path in files:
-            archive.write(path, f"{directory.name}/{path.name}")
+    try:
+        with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for path in files:
+                relative = _relative_export_path(service, path)
+                archive.write(_resolve_export(service, relative), relative)
+    except Exception:
+        archive_path.unlink(missing_ok=True)
+        raise
     return FileResponse(
         archive_path,
         media_type="application/zip",

@@ -3,10 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import AppConfig
+from app.pipeline.queue import READING_KIND, SAMPLE_KIND
 from app.pipeline.service import ReadingStudioService
 from app.security.sessions import SESSION_COOKIE
 from app.security.settings import build_security_runtime
@@ -47,6 +49,19 @@ def create_app(
         """Liveness only: no version, path or counter information."""
 
         return {"status": "ok"}
+
+    @application.get("/readyz", include_in_schema=False)
+    def readiness() -> Response:
+        """Reading readiness: database accessible and both consumers advertised."""
+        try:
+            ready = service.queue.has_consumers((READING_KIND, SAMPLE_KIND))
+        except SQLAlchemyError:
+            ready = False
+        return JSONResponse(
+            {"status": "ok" if ready else "unavailable"},
+            status_code=200 if ready else 503,
+            headers={"Cache-Control": "no-store"},
+        )
 
     @application.get("/api/csrf-token", include_in_schema=False)
     def csrf_token(request: Request) -> dict[str, str]:

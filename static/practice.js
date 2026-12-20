@@ -40,6 +40,51 @@
   const hydrate = answers => {
     fields.forEach(f => { const value = answers?.[f.name.slice(1)] || ''; if (f.type === 'radio' || f.type === 'checkbox') f.checked = Array.isArray(value) ? value.includes(f.value) : f.value === value; else f.value = value; });
   };
+  // Cache only answers for this tab, after the server assigned a study attempt.
+  // No exams, questions, explanations, identity or credentials are stored here.
+  const packageVersion = form.elements.package_version.value;
+  const cacheKey = () => `ielts:study:${unit}:${id}`;
+  let deciding = false;
+  const forget = () => {
+    if (mode !== 'study') return;
+    try { sessionStorage.removeItem(cacheKey()); } catch { /* storage disabled */ }
+  };
+  const remember = () => {
+    if (mode !== 'study' || !state || submitting || deciding || !dirty) return false;
+    try {
+      sessionStorage.setItem(cacheKey(), JSON.stringify({
+        revision, packageVersion, answers: collect(), savedAt: Date.now()
+      }));
+      return true;
+    } catch { return false; }
+  };
+  const offerDraft = () => {
+    if (mode !== 'study' || !state) return;
+    let local;
+    try { local = parse(sessionStorage.getItem(cacheKey())); } catch { return; }
+    if (!local || !local.answers || typeof local.answers !== 'object') return;
+    if (!Number.isFinite(local.savedAt) || Math.abs(Date.now() - local.savedAt) > 86400000) {
+      forget(); status('本标签页暂存已过期，已恢复服务器草稿'); return;
+    }
+    if (JSON.stringify(collect()) === JSON.stringify(local.answers)) { forget(); return; }
+    const same = local.revision === revision && local.packageVersion === packageVersion;
+    deciding = true;
+    const dialog = el('local-dialog');
+    el('local-message').textContent = same
+      ? '本标签页有尚未同步的作答。恢复后将尝试保存到服务器，保留服务器版本会清除本地暂存。'
+      : '服务器草稿或题包已有更新。为保护新版，不能覆盖。保留服务器版本会清除本地暂存。';
+    el('local-restore').disabled = !same;
+    dialog.addEventListener('cancel', event => event.preventDefault());
+    el('local-discard').onclick = () => {
+      forget(); dialog.close(); deciding = false; status('已保留服务器草稿');
+    };
+    el('local-restore').onclick = () => {
+      if (!same || local.revision !== revision || blocked) return;
+      hydrate(local.answers); dialog.close(); deciding = false;
+      changed(); status('已恢复本地答案，等待同步');
+    };
+    dialog.showModal();
+  };
   const capture = (scroller, selector) => {
     const children = [...scroller.querySelectorAll(selector)], top = scroller.getBoundingClientRect().top;
     if (scroller.scrollTop < 2) return { anchor: null, offset: 0 };
@@ -85,7 +130,7 @@
     document.querySelectorAll('[data-jump]').forEach(b => b.classList.toggle('active', el(`question-${b.dataset.jump}`)?.closest('.question-group') === group));
   };
   numbers.forEach(n => { const button = document.createElement('button'); button.type = 'button'; button.id = `nav-${n}`; button.textContent = n; button.addEventListener('click', () => jump(n)); el('numbers').append(button); });
-  const follow = data => { if (data.status === 'submitted' && data.redirect_url) { dirty = false; submitting = true; location.assign(data.redirect_url); return true; } return false; };
+  const follow = data => { if (data.status === 'submitted' && data.redirect_url) { dirty = false; forget(); submitting = true; location.assign(data.redirect_url); return true; } return false; };
   const accept = data => {
     if (follow(data)) return;
     state = { ...state, ...data }; revision = data.revision; id = data.attempt_id;
@@ -101,20 +146,24 @@
     if (error.status === 409) {
       blocked = true; status(error.message, true); el('reload-state').hidden = false;
       el('submit').disabled = true;
-    } else status(`${error.message} 未保存的答案仍在本页，请重试。`, true);
+    } else if (remember()) {
+      status('未同步，答案暂存于本标签页。请勿关闭。', true);
+    } else {
+      status(mode === 'exam' ? '断网时计时继续，到时按服务器记录交卷。' : '仅本页保留，无法暂存。请重试。', true);
+    }
   };
   const start = async minutes => {
     if (starting) return false;
     starting = true;
     try {
-      accept(await request('start', { attempt_id: id, mode, minutes }));
+      accept(await request('start', { attempt_id: id, mode, minutes, package_version: packageVersion }));
       fields.forEach(f => f.disabled = false); status('服务器草稿就绪'); return true;
     } catch (error) { fail(error); return false; }
     finally { starting = false; if (state && dirty) setTimeout(save, 0); }
   };
   const save = () => {
     clearTimeout(timer);
-    if (blocked || submitting) return Promise.resolve(false);
+    if (blocked || submitting || deciding) return Promise.resolve(false);
     if (!state) return mode === 'study' ? start(20).then(ok => ok ? save() : false) : Promise.resolve(false);
     pending++;
     queue = queue.then(async () => {
@@ -122,14 +171,20 @@
       captureUI(); const version = generation;
       status('正在保存…');
       try {
-        const data = await request('save', { attempt_id: id, revision, answers: collect(), elapsed_seconds: elapsed(), ui });
-        accept(data); if (version === generation) dirty = false;
-        status(data.status === 'submitted' ? '已交卷' : '已保存到服务器'); return true;
+        const data = await request('save', { attempt_id: id, revision, package_version: packageVersion, answers: collect(), elapsed_seconds: elapsed(), ui });
+        accept(data);
+        if (version === generation || data.status === 'submitted') {
+          dirty = false; forget();
+          status(data.status === 'submitted' ? '已交卷' : '已保存到服务器');
+        } else {
+          remember(); status('还有新修改，等待同步');
+        }
+        return true;
       } catch (error) { fail(error); return false; }
     }).finally(() => { pending--; });
     return queue;
   };
-  const changed = () => { generation++; dirty = true; progress(); clearTimeout(timer); timer = setTimeout(save, 500); };
+  const changed = () => { if (deciding || submitting) return; generation++; dirty = true; remember(); progress(); clearTimeout(timer); timer = setTimeout(save, 500); };
   const showPane = (pane, saveChange = true) => {
     captureUI(); ui.pane = pane; shell.dataset.mobilePane = pane;
     document.querySelectorAll('[data-show-pane]').forEach(b => b.setAttribute('aria-selected', String(b.dataset.showPane === pane)));
@@ -201,7 +256,7 @@
     if (!await save()) return;
     if (submitting) return;
     submitting = true; el('submit').disabled = true; status('正在判分…');
-    try { const data = await request('submit', { attempt_id:id, revision, answers:collect(), elapsed_seconds:elapsed(), ui }); dirty=false; location.assign(data.redirect_url); }
+    try { const data = await request('submit', { attempt_id:id, revision, package_version: packageVersion, answers:collect(), elapsed_seconds:elapsed(), ui }); dirty=false; forget(); location.assign(data.redirect_url); }
     catch(error) { submitting=false; el('submit').disabled=blocked; fail(error); sync(); }
   };
   form.addEventListener('submit', event => {
@@ -216,7 +271,7 @@
   const format = s => `${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`;
   let polling = false;
   const sync = async () => {
-    if (!state || polling || pending || submitting || blocked) return;
+    if (!state || polling || pending || submitting || blocked || deciding) return;
     polling=true;
     try {
       const data = await request(`state/${id}`);
@@ -243,7 +298,7 @@
   document.querySelectorAll('a').forEach(a => a.addEventListener('click', async event => { if (!dirty || event.metaKey || event.ctrlKey || a.getAttribute('href').startsWith('#')) return; event.preventDefault(); if (await save()) location.assign(a.href); }));
   let scrollSave;
   const scrolled = event => {
-    if(restoring || scrollLock) return;
+    if(restoring || scrollLock || deciding) return;
     captureUI();
     if(event.currentTarget === questions && getComputedStyle(questions.parentElement).display !== 'none') {
       const bounds=questions.getBoundingClientRect(), focused=document.activeElement;
@@ -275,7 +330,7 @@
   resizer.addEventListener('pointerup',e=>{if(resizer.hasPointerCapture(e.pointerId))resizer.releasePointerCapture(e.pointerId);});
   if(window.visualViewport){const base=window.innerHeight;const fit=()=>{const h=window.visualViewport.height;document.body.classList.toggle('keyboard-open',base-h>140);document.body.style.setProperty('--visible-height',`${h}px`);requestAnimationFrame(() => requestAnimationFrame(revealFocusedAnswer));};window.visualViewport.addEventListener('resize',fit);fit();}
   hydrate(state?.answers || {}); document.body.style.setProperty('--text-size',`${ui.text_size}px`); paint(); showPane(ui.pane,false); progress();
-  if(state) { accept(state); status('已恢复服务器草稿'); }
+  if(state) { accept(state); status('已恢复服务器草稿'); offerDraft(); }
   else if(mode==='exam'){fields.forEach(f=>f.disabled=true);el('start-dialog').showModal();}
   else start(20);
 })();

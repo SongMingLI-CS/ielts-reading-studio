@@ -162,6 +162,33 @@ corpus_approvals = Table(
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
 )
 
+worker_signals = Table(
+    "worker_signals",
+    metadata,
+    Column("worker_id", String, primary_key=True),
+    Column("kind", String, primary_key=True),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+)
+
+practice_versions = Table(
+    "practice_versions",
+    metadata,
+    Column("digest", String, primary_key=True),
+    Column("unit_id", String, ForeignKey("generation_units.id"), nullable=False, index=True),
+    Column("package", Text, nullable=False),
+)
+
+review_decisions = Table(
+    "review_decisions",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("unit_id", String, ForeignKey("generation_units.id"), nullable=False, index=True),
+    Column("version", String, nullable=False),
+    Column("decision", String, nullable=False),
+    Column("note", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)
+
 practice_attempts = Table(
     "practice_attempts",
     metadata,

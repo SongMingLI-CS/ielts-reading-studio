@@ -205,6 +205,7 @@ class QuestionIndex:
 
     threshold: float = DEFAULT_THRESHOLD
     stems: list[QuestionStem] = field(default_factory=list)
+    _versions: dict[str, tuple[int, int, int] | str] = field(default_factory=dict, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def __len__(self) -> int:
@@ -220,7 +221,28 @@ class QuestionIndex:
             self.stems.extend(stems)
 
     def add_package(self, package: Any) -> None:
-        self.add(stems_from_package(package))
+        updated = stems_from_package(package)
+        with self._lock:
+            self.stems = [s for s in self.stems if s.unit_id != package.unit.id]
+            self.stems.extend(updated)
+
+    def sync(self, versions, load_package, *, refresh: bool = False) -> None:
+        """Replace only changed editions and retire removed units, atomically."""
+        with self._lock:
+            previous = {} if refresh else self._versions
+            same = {key for key, value in versions.items() if value is not None and previous.get(key) == value}
+            kept = [stem for stem in self.stems if stem.unit_id in same]
+            accepted = {key: versions[key] for key in same}
+            for key, version in versions.items():
+                if version is None or key in same:
+                    continue
+                try:
+                    kept.extend(stems_from_package(load_package(key)))
+                except (FileNotFoundError, ValueError):
+                    continue
+                accepted[key] = version
+            self.stems = kept
+            self._versions = accepted
 
     def match(
         self,

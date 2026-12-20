@@ -283,7 +283,7 @@ def test_database_created_by_metadata_is_stamped_at_its_matching_revision(
             connection.execute(text(statement))
 
     assert looks_like_legacy_database(database.engine) is True
-    assert detect_legacy_revision(database.engine) == "0004"
+    assert detect_legacy_revision(database.engine) == "0005"
 
     result = database.migrate()
 
@@ -291,3 +291,18 @@ def test_database_created_by_metadata_is_stamped_at_its_matching_revision(
     assert result.to_revision == result.head_revision
     assert row_counts(database.engine) == dict.fromkeys(TRACKED_TABLES, 1)
     assert database.schema_revision() == result.head_revision
+
+
+def test_0004_to_0005_preserves_attempts(tmp_path: Path) -> None:
+    database = Database(tmp_path / "prior.db")
+    config = alembic_config(str(database.engine.url))
+    command.upgrade(config, "0004")
+    with database.engine.begin() as connection:
+        for statement in LEGACY_ROWS:
+            connection.execute(text(statement))
+    assert database.migrate().from_revision == "0004"
+    assert database.migrate().to_revision == "0005"
+    assert row_counts(database.engine) == dict.fromkeys(TRACKED_TABLES, 1)
+    assert set(inspect(database.engine).get_table_names()) >= {
+        "worker_signals", "practice_versions", "review_decisions",
+    }

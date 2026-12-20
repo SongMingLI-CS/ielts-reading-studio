@@ -150,3 +150,62 @@ def test_fill_phonetics_only_touches_items_without_phonetic():
     assert items[0].phonetic == "/ɡeɪz/"
     assert items[1].phonetic == "/hush/"
     assert usage["filled"] == 1
+
+
+def test_split_charges_and_failure_survive_restart_without_replaying_completed_half(tmp_path):
+    from ielts_novel.processors.vocabulary_builder import Bucket
+
+    class SplitProvider(FakeProvider):
+        def complete_json(self, **kwargs):
+            self.calls += 1
+            if self.calls in (1, 3):
+                raise RuntimeError("offline")
+            return {"items": []}, 7, 11
+
+    provider = SplitProvider()
+    path = tmp_path / "vocabulary.json"
+
+    def build():
+        return VocabularyBuilder(provider, path, target=300, batch_size=24, concurrency=1,
+                                 buckets=[Bucket("B2", "noun", 24)], log=lambda _: None).build(rounds=1)
+
+    first = build()
+    assert (first.requests, first.unknown_requests, first.input_tokens, first.output_tokens) == (3, 2, 7, 11)
+    assert first.failures
+    saved = json.loads(builder_partial(path).read_text(encoding="utf-8"))
+    assert saved["usage"]["requests"] == 3
+    assert len(saved["split_batches"]) == 1
+    second = build()
+    assert (second.requests, second.unknown_requests, provider.calls) == (1, 0, 4)
+    saved = json.loads(builder_partial(path).read_text(encoding="utf-8"))
+    assert saved["usage"] == {"requests": 4, "unknown_requests": 2, "input_tokens": 14, "output_tokens": 22}
+    assert not saved["split_batches"]
+    assert len(saved["done_batches"]) == 1
+
+
+def test_completed_key_with_a_gap_does_not_skip_failed_earlier_batch(tmp_path):
+    from ielts_novel.processors.vocabulary_builder import DOMAINS, Bucket
+
+    path = tmp_path / "vocabulary.json"
+    done = f"B2:noun#1#d{len(DOMAINS)}"
+    builder_partial(path).write_text(json.dumps({"done_batches": [done], "attempts": {"B2:noun": 2}}))
+    provider = FakeProvider()
+    builder = VocabularyBuilder(provider, path, target=500, batch_size=10, concurrency=1,
+                                buckets=[Bucket("B2", "noun", 20)], log=lambda _: None)
+    builder.build(rounds=1)
+    keys = json.loads(builder_partial(path).read_text(encoding="utf-8"))["done_batches"]
+    assert f"B2:noun#0#d{len(DOMAINS)}" in keys
+    assert done in keys
+
+
+def test_invalid_existing_catalogue_is_never_silently_replaced(tmp_path):
+    import pytest
+
+    path = tmp_path / "vocabulary.json"
+    path.write_text("[", encoding="utf-8")
+    provider = FakeProvider()
+    builder = VocabularyBuilder(provider, path, target=20, concurrency=1, log=lambda _: None)
+    with pytest.raises(ValueError):
+        builder.build(rounds=1)
+    assert path.read_text(encoding="utf-8") == "["
+    assert not provider.calls

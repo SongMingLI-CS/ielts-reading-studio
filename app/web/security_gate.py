@@ -41,7 +41,7 @@ from app.security.settings import (
 LOGGER = logging.getLogger("app.web.security")
 
 #: Paths that never require a session, CSRF token or HTTPS upgrade.
-PUBLIC_PATHS = frozenset({"/healthz"})
+PUBLIC_PATHS = frozenset({"/healthz", "/readyz"})
 
 WEAK_LOGIN_MESSAGE = "需要登录"
 

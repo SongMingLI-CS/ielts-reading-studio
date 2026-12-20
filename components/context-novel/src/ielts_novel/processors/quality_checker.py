@@ -48,6 +48,10 @@ class QualityChecker:
             issues.append("duplicate_paragraph_ids")
         if set(source_ids) != set(output_ids) or len(source_ids) != len(output_ids):
             issues.append("paragraph_ids_mismatch")
+        elif source_ids != output_ids:
+            issues.append("paragraph_order_mismatch")
+        if source.chapter_id != converted.chapter_id:
+            issues.append("chapter_identity_mismatch")
         if converted.chapter_id != source.chapter_id:
             issues.append("chapter_id_mismatch")
 

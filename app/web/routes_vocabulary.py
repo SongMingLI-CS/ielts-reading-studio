@@ -19,6 +19,7 @@ from app.vocabulary import (
     study_rows,
     tracked_rows,
 )
+from app.vocabulary.collection import review_version as current_version
 from app.vocabulary.srs import MAX_BOX, OUTCOME_LABELS
 
 from .dependencies import get_service
@@ -211,6 +212,7 @@ def _with_params(target: str, **params: str) -> str:
 def answer_card(
     service: Annotated[ReadingStudioService, Depends(get_service)],
     word: Annotated[str, Form()],
+    review_version: Annotated[str | None, Form()] = None,
     choice: Annotated[str, Form()] = "",
     mode: Annotated[str, Form()] = "due",
     return_to: Annotated[str | None, Form()] = None,
@@ -219,7 +221,7 @@ def answer_card(
     row = _find(study_rows(service), word)
     correct = (row["chinese_meaning"] or "").strip()
     outcome = "good" if correct and choice.strip() == correct else "again"
-    _apply(service, row, outcome)
+    _apply(service, row, outcome, review_version)
     return RedirectResponse(
         _with_params(
             _session_target(return_to),
@@ -236,6 +238,7 @@ def answer_card(
 def grade_card(
     service: Annotated[ReadingStudioService, Depends(get_service)],
     word: Annotated[str, Form()],
+    review_version: Annotated[str | None, Form()] = None,
     outcome: Annotated[str, Form()] = "good",
     mode: Annotated[str, Form()] = "due",
     return_to: Annotated[str | None, Form()] = None,
@@ -244,7 +247,7 @@ def grade_card(
     if outcome not in OUTCOME_LABELS:
         raise HTTPException(status_code=422, detail="Unsupported outcome")
     row = _find(study_rows(service), word)
-    _apply(service, row, outcome)
+    _apply(service, row, outcome, review_version)
     return RedirectResponse(
         _with_params(
             _session_target(return_to), mode=mode, feedback=outcome, last=row["word"]
@@ -266,9 +269,9 @@ def track_word(
         raise HTTPException(status_code=422, detail="Word is required")
     if action == "remove":
         service.repository.clear_vocabulary_review(key)
-    elif service.repository.get_vocabulary_review(key) is None:
-        service.repository.upsert_vocabulary_review(
-            key, box=1, due_at=_now(), seen=0, lapses=0
+    else:
+        service.repository.change_vocabulary_review(
+            key, lambda state: state or {"box": 1, "due_at": _now(), "seen": 0, "lapses": 0}
         )
     target = "/vocabulary" + (f"?scope={quote(scope)}" if scope else "")
     return RedirectResponse(target, status_code=303)
@@ -278,9 +281,13 @@ def track_word(
 def reset_word(
     service: Annotated[ReadingStudioService, Depends(get_service)],
     word: Annotated[str, Form()],
+    review_version: Annotated[str | None, Form()] = None,
     return_to: Annotated[str | None, Form()] = None,
 ):
-    service.repository.clear_vocabulary_review(word.strip().casefold())
+    def reset(state):
+        _check_revision(state, review_version)
+
+    service.repository.change_vocabulary_review(word, reset)
     return RedirectResponse(
         _with_params(_session_target(return_to), feedback="reset"), status_code=303
     )
@@ -294,17 +301,17 @@ def _find(rows: list[dict[str, Any]], word: str) -> dict[str, Any]:
     return row
 
 
+def _check_revision(state: dict | None, expected: str | None) -> None:
+    # Older clients may omit this field. Their updates still serialize.
+    if expected is not None and (not state or current_version(state) != expected):
+        raise HTTPException(409, "此卡片已更新或移除，请刷新复习页。此次操作未重复计入。")
+
+
 def _apply(
-    service: ReadingStudioService, row: dict[str, Any], outcome: str
+    service: ReadingStudioService, row: dict[str, Any], outcome: str, expected: str | None = None,
 ) -> dict[str, Any]:
-    """按 Leitner 规则更新复习状态并落库。"""
-    state = service.repository.get_vocabulary_review(row["key"])
-    result = schedule(state, outcome)
-    service.repository.upsert_vocabulary_review(
-        row["key"],
-        box=int(result["box"]),
-        due_at=result["due_at"],
-        seen=int(result["seen"]),
-        lapses=int(result["lapses"]),
-    )
-    return result
+    def grade(state):
+        _check_revision(state, expected)
+        return schedule(state, outcome)
+
+    return service.repository.change_vocabulary_review(row["key"], grade)

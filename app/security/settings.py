@@ -6,6 +6,7 @@ limiter and the policies instead of assembling them inline.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from app.config import AppConfig
@@ -35,6 +36,8 @@ TASK_PATH_SUFFIXES = (
 
 #: Unsafe requests that touch files, backups, imports or destructive edits.
 SENSITIVE_PATH_SUFFIXES = (
+    "/revision",
+    "/decide",
     "/import",
     "/rebind",
     "/delete",
@@ -71,7 +74,9 @@ class SecurityRuntime:
         if method not in {"POST", "PUT", "PATCH", "DELETE"}:
             return None
         normalised = path.rstrip("/") or "/"
-        if any(normalised.endswith(suffix) for suffix in TASK_PATH_SUFFIXES):
+        if (normalised == "/api/scholar/import"
+                or re.fullmatch(r"/api/learn/[^/]+/[^/]+/(?:guide|vocabulary)", normalised)
+                or any(normalised.endswith(suffix) for suffix in TASK_PATH_SUFFIXES)):
             return TASK_BUCKET, self.policies[TASK_BUCKET]
         if any(normalised.endswith(suffix) for suffix in SENSITIVE_PATH_SUFFIXES):
             return SENSITIVE_BUCKET, self.policies[SENSITIVE_BUCKET]

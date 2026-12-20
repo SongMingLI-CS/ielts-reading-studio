@@ -74,3 +74,11 @@ def test_estimate_of_no_units_is_zero(config):
     assert estimate.maximum_requests == 0
     assert estimate.minimum_tokens == 0
     assert estimate.maximum_tokens == 0
+
+
+def test_optional_revisions_only_raise_the_upper_estimate(config, chapter):
+    units = plan(config, chapter)
+    minimum = estimate_run(units, 0, 0)
+    optional = estimate_run(units, 3, 4)
+    assert optional.minimum_tokens == minimum.minimum_tokens
+    assert optional.maximum_tokens > minimum.maximum_tokens

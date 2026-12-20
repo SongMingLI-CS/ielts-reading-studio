@@ -2,8 +2,9 @@
 {% block title %}抽样审阅 · Learning Studio{% endblock %}
 {% block content %}
 {% if sampled %}<p class="library-flash">已抽 {{ sampled }} 篇进入审阅队列，请逐篇过一眼内容和答案。</p>{% endif %}
-{% if decided == 'passed' %}<p class="library-flash">已标记为「通过」，这一篇出题质量确认没问题。</p>{% endif %}
-{% if decided == 'failed' %}<p class="library-flash">已标记为「需返工」，可以到材料库重新生成该篇。</p>{% endif %}
+{% if outcome == 'passed' %}<p class="library-flash">已标记为「通过」，这一篇出题质量确认没问题。</p>{% endif %}
+{% if outcome == 'failed' %}<p class="library-flash">已暂停新练习和导出。请在下方修订后复审。</p>{% endif %}
+{% if outcome == 'revised' %}<p class="library-flash">新版已保存并通过本地质检，复审通过后才能练习和导出。</p>{% endif %}
 
 <section class="library-hero">
   <div class="library-copy">
@@ -59,6 +60,7 @@
         <a class="button ghost small" href="/practice/{{ row.unit.id }}/analysis">打开文章与答案</a>
       </header>
       <form class="review-actions" action="/review/{{ row.unit.id }}/decide" method="post">{{ csrf_field() }}
+        <input type="hidden" name="package_version" value="{{ row.package_version }}">
         <label>批注（可选）
           <input type="text" name="note" placeholder="例如：第 7 题证据句太弱" maxlength="200">
         </label>
@@ -66,7 +68,7 @@
         <button type="submit" name="decision" value="rework" class="danger">需返工</button>
       </form>
       {% if row.unit and row.unit.corpus_id %}
-      <p class="inline-note plain">需要重做这一篇：去 <a class="text-link" href="/corpora/{{ row.unit.corpus_id }}/configure">生成题目</a> 页把 #{{ row.ordinal }} 加入生成范围。</p>
+      <p class="inline-note plain">标为需返工后暂停新练习和导出，已有作答保留。核对修订内容后可在下方复审。</p>
       {% endif %}
     </article>
     {% endfor %}
@@ -76,6 +78,18 @@
   {% endif %}
 </section>
 
+{% if automatic_rejections %}
+<section class="config-block">
+  <h2>自动质检退回（{{ automatic_rejections|length }}）</h2>
+  <p>可手动修订后重新质检。已有阶段内容会尽量带入，不发起新的模型调用。</p>
+  <ul class="keep-list">
+    {% for item in automatic_rejections %}
+    <li><a href="/review/{{ item.id }}/revision">修订第 {{ item.ordinal }} 篇 · {{ item.corpus_id[:8] }}</a></li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
 {% if decided %}
 <section class="config-block">
   <header class="config-head"><div><h2>已审阅（{{ decided|length }}）</h2><p>最近的决定排在前面。</p></div></header>
@@ -83,11 +97,23 @@
     {% for row in decided %}
     <div class="settings-row">
       <span class="settings-name">
-        {% if row.sample.status == 'passed' %}<span class="badge status-practice">通过</span>{% else %}<span class="badge status-review">需返工</span>{% endif %}
+        {% if row.outdated %}<span class="badge status-review">题包已更新，需复审</span>{% elif row.sample.status == 'passed' %}<span class="badge status-practice">通过</span>{% else %}<span class="badge status-review">需返工</span>{% endif %}
         #{{ row.ordinal }}
       </span>
       <span class="settings-value">{{ row.title or row.unit.id }}</span>
       <span class="settings-note">{{ row.note or '（无批注）' }}</span>
+      {% if row.package %}
+      {% if row.sample.status == 'failed' %}<a class="text-link" href="/review/{{ row.unit.id }}/revision">修订题包</a>{% endif %}
+      <details><summary>复审本篇</summary>
+        <a href="/practice/{{ row.unit.id }}/analysis">核对原文和答案</a>
+        <form class="review-actions" action="/review/{{ row.unit.id }}/decide" method="post">{{ csrf_field() }}
+          <input type="hidden" name="package_version" value="{{ row.package_version }}">
+          <label>复审说明<input type="text" name="note" maxlength="200" required></label>
+          <button type="submit" name="decision" value="pass">复审通过</button>
+          <button type="submit" name="decision" value="rework" class="danger">需返工</button>
+        </form>
+      </details>
+      {% endif %}
     </div>
     {% endfor %}
   </div>

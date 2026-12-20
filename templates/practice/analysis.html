@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ package.passage.title }} · 学习解析{% endblock %}
 {% block content %}
+{% if reconstructed %}<p role="status">本次作答没有逐题快照，以下解析按可用题包复算，仅供参考。</p>{% endif %}
 <div class="practice-topbar">
   <a class="back-link" href="/practice">← 阅读训练</a>
   <div class="practice-meta"><span class="difficulty-pill">{{ package.passage.difficulty.value|title }}</span><span>{{ package.passage.word_count }} words</span></div>

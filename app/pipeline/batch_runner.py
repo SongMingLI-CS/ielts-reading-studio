@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -9,6 +10,7 @@ from app.config import AppConfig, redact_secrets
 from app.models import GenerationUnit, UnitStatus
 from app.planning.estimate import estimate_run
 from app.storage.artifacts import ArtifactStore
+from app.storage.lease import owns_job
 from app.storage.repositories import Repository
 
 from .unit_runner import UnitRunResult
@@ -41,18 +43,32 @@ class BatchRunner:
         if job is None:
             raise KeyError(f"Unknown job: {job_id}")
         summary = BatchRunSummary(job_id=job_id)
-        if job["status"] in {"paused", "cancelled"}:
+        if job["status"] == "queued":
+            if not self.repository.update_job(job_id, status="running", expected="queued"):
+                raise RuntimeError("作业已被其他执行器领取")
+        elif job["status"] != "running" or not owns_job(job_id):
             return summary
-        self.repository.update_job(job_id, status="running", payload=job["payload"])
+        bound = self.repository.list_job_units(job_id)
+        expected = job["payload"].get("unit_ids", [])
         candidates = [
             unit
-            for unit in self.repository.list_job_units(job_id)
+            for unit in bound
             if unit.status not in {UnitStatus.COMPLETED, UnitStatus.CANCELLED}
         ]
         batch_size = int(job["payload"].get("batch_size", self.config.batch_size))
         concurrency = int(job["payload"].get("concurrency", self.config.concurrency))
         concurrency = max(1, min(8, concurrency))
-        candidates = self._within_limits(candidates, batch_size=batch_size)
+        if (
+            not expected or sorted(expected) != sorted(unit.id for unit in bound)
+            or len(self._within_limits(candidates, batch_size=batch_size)) != len(candidates)
+        ):
+            summary.blocked = True
+            self.repository.update_job(
+                job_id, status="blocked", expected="running",
+                payload={**job["payload"], "error": "单元归属不完整或超过本次运行上限，请核对后分批提交"},
+            )
+            self._write_summary(job_id, summary)
+            return summary
         pending_units = iter(candidates)
         in_flight: dict[Future, GenerationUnit] = {}
         consecutive_failures = 0
@@ -73,6 +89,7 @@ class BatchRunner:
                             self.repository.update_job(
                                 job_id,
                                 status="blocked",
+                                expected="running",
                                 payload={**job["payload"], "error": redact_secrets(exc)},
                             )
                     except Exception:  # noqa: BLE001 - unit failures must remain isolated
@@ -102,8 +119,15 @@ class BatchRunner:
 
         current = self.repository.get_job(job_id)
         if current is not None and current["status"] == "running":
-            status = "completed" if not summary.failed and not summary.needs_review else "completed_with_errors"
-            self.repository.update_job(job_id, status=status, payload=job["payload"])
+            persisted = {unit.id: unit.status for unit in self.repository.list_job_units(job_id)}
+            missing = [uid for uid in expected if persisted.get(uid) != UnitStatus.COMPLETED]
+            summary.completed = [uid for uid in summary.completed if uid not in missing]
+            summary.failed.extend(uid for uid in missing if uid not in summary.failed + summary.needs_review)
+            status = "completed" if not missing and not summary.failed else "completed_with_errors"
+            self.repository.update_job(
+                job_id, status=status, expected="running",
+                payload={**job["payload"], "incomplete_unit_ids": missing},
+            )
         self._write_summary(job_id, summary)
         return summary
 
@@ -120,7 +144,7 @@ class BatchRunner:
                 unit = next(pending_units)
             except StopIteration:
                 return
-            future = executor.submit(self.unit_runner.run, unit.id, job_id=job_id)
+            future = executor.submit(copy_context().run, self.unit_runner.run, unit.id, job_id=job_id)
             in_flight[future] = unit
 
     def _within_limits(
@@ -158,6 +182,8 @@ class BatchRunner:
             {
                 "job_id": job_id,
                 "unit_count": total,
+                "unresolved": total - completed - failed,
+                "blocked": summary.blocked,
                 "completed": completed,
                 "failed": failed,
                 "completion_rate": completed / total if total else 0.0,

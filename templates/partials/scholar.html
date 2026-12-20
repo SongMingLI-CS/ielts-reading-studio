@@ -8,12 +8,14 @@
     <label>材料标题<input name="title" maxlength="200" required></label>
     <label>原文片段<textarea name="text" rows="7" maxlength="12000" required placeholder="选中的原文会显示在这里，也可以直接粘贴。"></textarea></label>
     <label>想弄懂的问题<textarea name="question" rows="3" maxlength="2000" required>请解释这段原文的含义、关键概念和重要表达，并结合例子帮助我理解。</textarea></label>
+    <p class="scholar-destination muted">发送给 ScholarKernel（{{ scholar_url() }}）</p>
     <p class="scholar-source muted"></p>
+    <p class="scholar-note muted">将发送材料标题、原文片段、问题、来源和请求编号。有文档版本时会附在问题后。对话保存在 ScholarKernel，需要单独登录。</p>
+    <label class="scholar-confirm"><input type="checkbox" name="confirm_share" required>我已核对内容，同意发送并保存对话</label>
     <div class="scholar-dialog-actions"><button type="submit">创建研究对话</button><a class="button ghost scholar-result" href="{{ scholar_url() }}" target="_blank" rel="noopener noreferrer" hidden>打开研究对话 ↗</a></div>
     <p id="scholar-status" role="status" aria-live="polite"></p>
-    <p class="scholar-note muted">仅发送这里的原文、问题和来源。创建对话不会调用 AI；打开后可编辑问题并发送。ScholarKernel 使用独立登录。</p>
   </form>
 </dialog>
-<link rel="stylesheet" href="/static/scholar.css?v=1">
-<script src="/static/scholar.js?v=3" defer></script>
+<link rel="stylesheet" href="/static/scholar.css?v=2">
+<script src="/static/scholar.js?v=4" defer></script>
 {% endif %}

@@ -9,14 +9,14 @@
 <header class="preview-head">
   <p class="eyebrow">Backup</p>
   <h1>备份与恢复</h1>
-  <p class="lead">下载包含学习记录、生成内容与来源材料的 ZIP 备份，方便迁移和恢复。可以在服务运行时备份；<b>不包含 <code>.env</code> 与 <code>.env.web</code> 中的密钥配置。</b></p>
+  <p class="lead">下载包含学习记录、生成内容与来源材料的 ZIP 备份，方便迁移和恢复。每个数据库单独生成一致性快照。要保持各库和文件相互对应，请先停止写入和后台任务。<b>不包含 <code>.env</code> 与 <code>.env.web</code> 中的密钥配置。</b></p>
 </header>
 
 <dl class="preview-facts">
   <div><dt>数据库</dt><dd>{{ database_mb }} MB</dd></div>
   <div><dt>产物目录 output/</dt><dd>{{ output_mb }} MB · {{ facts.output_files }} 个文件</dd></div>
   <div><dt>源文件 input/</dt><dd>{{ input_mb }} MB · {{ facts.input_files }} 个文件</dd></div>
-  <div><dt>预计压缩包</dt><dd>≤ {{ total_mb }} MB</dd></div>
+  <div><dt>目录体积粗估</dt><dd>约 {{ total_mb }} MB</dd></div>
 </dl>
 
 <section class="config-block">
@@ -24,7 +24,7 @@
     <div><h2>下载备份</h2><p>生成需要一点时间（文件越多越久），完成后浏览器会直接保存 zip。</p></div>
   </header>
   <p class="gate-note">包含：<code>state.db</code>（一致性快照）、<code>output/</code>（清单、Package、阶段结果、报告、导出）、<code>input/</code>（导入时保存的源文件副本），以及一份说明文件。</p>
-  <p class="inline-note plain">恢复方法：停止服务 → 把压缩包解到项目目录（覆盖 <code>state.db</code> 与 <code>output/</code>）→ 重新启动服务。SSH 上的密码、API Key 不在包里，需要另行保管。</p>
+  <p class="inline-note plain">请将备份放在受保护的位置。恢复前停止网页和全部工作进程，保留现有数据，解压到空目录。核验 <code>BACKUP-MANIFEST.json</code> 中的各库摘要，按下方配置路径还原唯一主库 <code>state.db</code>、输入和输出。不要混入旧 WAL 文件。检查课程记录和分书产物后再恢复写入。</p>
   <div class="danger-actions">
     <a class="button" href="/backup/download">下载备份 zip</a>
     <a class="button ghost" href="/corpora">返回材料库</a>

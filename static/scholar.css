@@ -10,3 +10,8 @@
 #scholar-status{font-size:.83rem;min-height:1.4rem}.scholar-note{margin-bottom:0}
 @media(max-width:700px){.scholar-launch{bottom:5rem;right:.85rem;font-size:.75rem;padding:.55rem .75rem}#scholar-dialog{padding:1.1rem;max-height:calc(100dvh - 2rem)}.scholar-dialog-head h2{font-size:1.2rem}}
 @media print{.scholar-launch,#scholar-dialog{display:none}}
+#scholar-dialog .scholar-confirm{display:flex;align-items:center;gap:.6rem;min-height:44px;cursor:pointer}
+#scholar-dialog .scholar-confirm input{margin:0;width:1.15rem;height:1.15rem;min-height:0;flex:none}
+#scholar-dialog .scholar-destination{overflow-wrap:anywhere;margin-bottom:.3rem}
+#scholar-dialog .scholar-source{margin-top:0}
+@media(max-width:700px){#scholar-dialog input,#scholar-dialog textarea{font-size:1rem}}

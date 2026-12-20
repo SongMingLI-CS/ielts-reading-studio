@@ -109,3 +109,62 @@ def test_invalid_agent_schema_is_saved_as_failed_unit(pipeline_app, fakes):
     assert result.error_code == "agent_schema_error"
     assert repository.get_unit(unit.id).status == UnitStatus.FAILED
     assert store._destination(f"failed/{unit.id}.json").is_file()
+
+
+def test_concurrent_units_recheck_other_worker_results_before_delivery(pipeline_app, fakes):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from app.models import QualityReport
+    from app.pipeline.service import ReadingStudioService
+
+    config, repo, _store, unit = pipeline_app
+    repo.add_unit(unit.model_copy(update={"id": "u2", "ordinal": 2, "source_text_hash": "hash-2"}))
+    ready = Barrier(2)
+    seen = []
+    services = [ReadingStudioService(config, provider=object()) for _ in range(2)]
+    runners = [service.unit_runner(service.build_question_index()) for service in services]
+
+    def validate(_passage, _groups, *, existing_questions, **_options):
+        seen.append(len(existing_questions))
+        time.sleep(0.05)
+        return QualityReport(passed=not existing_questions)
+
+    def run(index):
+        runner = runners[index]
+        runner.author = fakes.author
+        runner.examiner = fakes.examiner
+        runner.source_text_loader = lambda _: "本地材料"
+        runner.after_stage = lambda stage: ready.wait(10) if stage == "examiner_assessment" else None
+        runner.passage_validator = PassValidator()
+        runner.question_validator = validate
+        return runner.run(f"u{index+1}").status
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(run, index) for index in range(2)]
+        errors = [f.exception() for f in futures if f.exception() is not None]
+        if errors:
+            raise ExceptionGroup("competing runners", errors)
+        states = [future.result() for future in futures]
+    assert set(states) == {UnitStatus.COMPLETED, UnitStatus.NEEDS_REVIEW}
+    assert seen.count(0) == 1
+    assert all(n > 0 for n in seen[1:])
+
+
+def test_failed_completion_is_not_published_to_the_index(pipeline_app, fakes, monkeypatch):
+    import pytest
+
+    from app.validators.similarity import QuestionIndex
+
+    _, repo, _, unit = pipeline_app
+    index = QuestionIndex()
+    transition = repo.transition
+
+    def reject(uid, current, target):
+        return False if target == UnitStatus.COMPLETED else transition(uid, current, target)
+
+    monkeypatch.setattr(repo, "transition", reject)
+    with pytest.raises(RuntimeError, match="Concurrent"):
+        make_runner(pipeline_app, fakes, question_index=index).run(unit.id)
+    assert len(index) == 0

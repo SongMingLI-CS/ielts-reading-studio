@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 from typing import Any
 
 from app.models import UnitStatus
@@ -71,6 +72,16 @@ def as_aware(value: Any) -> dt.datetime | None:
     return value if value.tzinfo else value.replace(tzinfo=dt.UTC)
 
 
+def review_version(state: dict | None) -> str:
+    """Use the complete displayed state, including subsecond due dates, across resets."""
+    if state is None:
+        return "absent"
+    due = as_aware(state["due_at"])
+    fields = (state["word"], state["box"], state["seen"], state["lapses"],
+              due.astimezone(dt.UTC).isoformat() if due else "")
+    return hashlib.sha256(repr(fields).encode("utf8")).hexdigest()
+
+
 def study_rows(service: Any) -> list[dict[str, Any]]:
     """全部词条 + 复习状态（box / 到期时间 / 复习次数）。
 
@@ -82,6 +93,7 @@ def study_rows(service: Any) -> list[dict[str, Any]]:
     reviews = service.repository.list_vocabulary_reviews()
     for row in rows:
         state = reviews.get(row["key"])
+        row["review_version"] = review_version(state)
         row["review_box"] = int(state["box"]) if state else 0
         row["due_at"] = as_aware(state["due_at"]) if state else None
         row["seen"] = int(state["seen"]) if state else 0

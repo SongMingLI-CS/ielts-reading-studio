@@ -25,7 +25,7 @@ def snapshot_database(database: str | Path, target: str | Path) -> bool:
     if source_path.resolve() == target_path.resolve():
         raise ValueError("快照目标不能与数据库文件相同")
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    source = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True)
+    source = sqlite3.connect(source_path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         destination = sqlite3.connect(target_path)
         try:

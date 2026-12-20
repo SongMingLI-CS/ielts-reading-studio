@@ -33,13 +33,21 @@ from app.planning.units import (
 from app.security.budget import check_batch_cost, enforce
 from app.storage.artifacts import ArtifactStore
 from app.storage.database import Database
-from app.storage.repositories import RUNNING_RECOVERY_STATUSES, Repository
+from app.storage.lease import owned_by, owns_job
+from app.storage.repositories import (
+    RUNNING_RECOVERY_STATUSES,
+    CapacityExceeded,
+    PackageUnavailable,
+    Repository,
+    package_digest,
+    review_blocks,
+)
 from app.validators.similarity import QuestionIndex
 from app.writing.models import WritingEvaluationRequest, WritingEvaluationResponse
 from app.writing.service import WritingEvaluationService
 
 from .batch_runner import BatchRunner
-from .queue import JobQueue, QueueLimitError
+from .queue import READING_KIND, JobQueue, QueueLimitError, new_worker_id
 from .unit_runner import UnitRunner
 
 
@@ -64,8 +72,7 @@ class ReadingStudioService:
         self.importer = CorpusImporter(config, repository=self.repository, store=self.store)
         self.exporter = ExportService()
         self._provider = provider
-        self._question_index: QuestionIndex | None = None
-        self._question_index_fingerprint: tuple[str, ...] | None = None
+        self._question_index = QuestionIndex(threshold=config.question_duplicate_threshold)
 
     def evaluate_writing(
         self, submission: WritingEvaluationRequest
@@ -101,33 +108,25 @@ class ReadingStudioService:
         return unit_source_text(unit, chapters)  # type: ignore[arg-type]
 
     def build_question_index(self, *, refresh: bool = False) -> QuestionIndex:
-        """把已完成篇目的题干收进索引，供跨篇去重使用。
-
-        读一次全部 Package 的成本随篇数线性增长，所以索引按"已完成篇目 ID 集合"
-        缓存：集合没变就直接复用，变了（新篇目完成）才重建。
-        """
-        units = [
-            unit
-            for corpus in self.repository.list_corpora()
-            for unit in self.repository.list_units(corpus.id)
-            if unit.status == UnitStatus.COMPLETED
-        ]
-        fingerprint = tuple(sorted(unit.id for unit in units))
-        if (
-            not refresh
-            and self._question_index is not None
-            and self._question_index_fingerprint == fingerprint
-        ):
+        """Refresh only changed on-disk editions, even when their IDs are stable."""
+        with self.store.question_gate():
+            self._sync_index(self._question_index, refresh=refresh)
             return self._question_index
-        index = QuestionIndex(threshold=self.config.question_duplicate_threshold)
-        for unit in units:
-            try:
-                index.add_package(self.load_package(unit.id))
-            except (FileNotFoundError, ValueError):
+
+    def _sync_index(self, index: QuestionIndex, *, refresh: bool = False) -> None:
+        versions = {}
+        revised = self.repository.revised_versions()
+        for uid in self.repository.completed_ids():
+            if uid in revised:
+                versions[uid] = revised[uid]
                 continue
-        self._question_index = index
-        self._question_index_fingerprint = fingerprint
-        return index
+            try:
+                stat = self.store._destination(Path("packages") / f"{uid}.json").stat()
+            except (FileNotFoundError, ValueError):
+                versions[uid] = None
+            else:
+                versions[uid] = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        index.sync(versions, self.load_package, refresh=refresh)
 
     def duplicate_report(
         self, *, threshold: float | None = None
@@ -161,6 +160,7 @@ class ReadingStudioService:
             examiner=ExaminerAgent(provider, self.config),
             source_text_loader=self.source_text_for_unit,
             question_index=question_index,
+            sync_index=self._sync_index,
         )
 
     def inspect_corpus(self, corpus_id: str) -> dict[str, Any]:
@@ -172,7 +172,7 @@ class ReadingStudioService:
             "corpus": corpus,
             "unit_count": len(units),
             "statuses": _counts(unit.status.value for unit in units),
-            "approval": self.repository.get_latest_corpus_approval(corpus_id),
+            "approval": self.current_approval(corpus_id),
         }
 
     def apply_boundary_overrides(
@@ -274,9 +274,9 @@ class ReadingStudioService:
             ),
             "jobs": len(jobs),
             "active_jobs": [
-                job["id"] for job in jobs if job["status"] in {"queued", "running"}
+                job["id"] for job in jobs if job["status"] in {"queued", "running", "paused", "blocked"}
             ],
-            "approved": self.repository.get_latest_corpus_approval(corpus_id) is not None,
+            "approved": self.is_corpus_approved(corpus_id),
             "artifacts": artifacts,
             "artifact_count": len(artifacts),
             "artifact_bytes": sum(_path_size(path) for path in artifacts),
@@ -287,7 +287,7 @@ class ReadingStudioService:
         impact = self.corpus_deletion_impact(corpus_id)
         if impact["running"] or impact["active_jobs"]:
             raise PermissionError(
-                "Corpus has running units or an active job; pause or cancel it first"
+                "Corpus has running units or an active job; finish or cancel it first"
             )
         units = self.repository.list_units(corpus_id)
         removed = [
@@ -297,10 +297,22 @@ class ReadingStudioService:
             )
             if path.exists()
         ]
+        roots = (self.store.root.resolve(), self.config.input_dir.resolve())
         for path in removed:
-            _remove_path(path)
+            if path.is_symlink() or not any(root in path.resolve().parents for root in roots):
+                raise PermissionError("清理范围超出材料目录，已停止删除")
+        # A database rollback must never remove a live corpus's only copy.
         counts = self.repository.delete_corpus(corpus_id)
-        return {"counts": counts, "removed": removed, "impact": impact}
+        pending = []
+        for path in removed:
+            try:
+                _remove_path(path)
+            except OSError:
+                pending.append(path)
+        return {
+            "counts": counts, "removed": [path for path in removed if path not in pending],
+            "cleanup_pending": pending, "impact": impact,
+        }
 
     def _corpus_artifact_paths(self, corpus: Corpus, unit_ids: set[str]) -> list[Path]:
         manifest = self.importer.locate_manifest(corpus)
@@ -342,6 +354,8 @@ class ReadingStudioService:
         ordinals: list[int] | None,
         difficulty: Difficulty,
         question_types: list[QuestionType],
+        *,
+        persist: bool = True,
     ) -> list[GenerationUnit]:
         if len(question_types) != 3 or len(set(question_types)) != 3:
             raise ValueError("Exactly three distinct question types are required")
@@ -363,7 +377,7 @@ class ReadingStudioService:
                     },
                 }
             )
-            if not self.repository.update_indexed_unit(changed):
+            if persist and not self.repository.update_indexed_unit(changed):
                 raise RuntimeError(f"Could not configure unit {unit.id}")
             configured.append(changed)
         return configured
@@ -374,21 +388,45 @@ class ReadingStudioService:
             raise ValueError("Sample unit does not belong to the corpus")
         if unit.status != UnitStatus.COMPLETED:
             raise ValueError("Sample unit must be completed before approval")
+        try:
+            package = self.deliverable_package(unit_id)
+        except FileNotFoundError as exc:
+            raise PackageUnavailable("样篇题包缺失，请恢复后再审批") from exc
         approval_id = f"{corpus_id}:{unit_id}"
         payload = {
             "unit_id": unit_id,
             "approved": True,
+            "package_version": package_digest(package),
             "difficulty": unit.difficulty.value,
             "question_types": [value.value for value in unit.question_types],
         }
-        existing = self.repository.get_corpus_approval(approval_id)
-        if existing is None:
-            self.repository.record_corpus_approval(approval_id, corpus_id, "approved", payload)
+        self.repository.record_corpus_approval(approval_id, corpus_id, "approved", payload)
         return {"id": approval_id, "corpus_id": corpus_id, "status": "approved", "payload": payload}
 
     def is_corpus_approved(self, corpus_id: str) -> bool:
+        return self.current_approval(corpus_id) is not None
+
+    def current_approval(self, corpus_id: str) -> dict | None:
         approval = self.repository.get_latest_corpus_approval(corpus_id)
-        return approval is not None and approval["status"] == "approved"
+        return approval if self._approval_matches(approval) else None
+
+    def _approval_matches(self, approval: dict | None) -> bool:
+        if not approval or approval["status"] != "approved":
+            return False
+        payload = approval["payload"]
+        try:
+            package = self.deliverable_package(payload["unit_id"])
+        except (KeyError, FileNotFoundError, ValueError):
+            return False
+        return payload.get("package_version") == package_digest(package)
+
+    def deliverable_package(self, unit_id: str) -> ReadingPackage:
+        package = self.load_package(unit_id)
+        if not package.quality_report.passed or review_blocks(
+            self.repository.get_review_sample(unit_id), package_digest(package)
+        ):
+            raise PackageUnavailable("题包未通过质量检查或正待人工复核")
+        return package
 
     def create_job(
         self,
@@ -413,7 +451,7 @@ class ReadingStudioService:
                 "请等待完成，或先暂停/取消旧任务再提交"
             )
         approval = self.repository.get_latest_corpus_approval(corpus_id)
-        if approval is None or approval["status"] != "approved":
+        if not self._approval_matches(approval):
             raise PermissionError("A completed sample must be explicitly approved before batch generation")
         approved_difficulty = Difficulty(approval["payload"]["difficulty"])
         approved_types = [QuestionType(value) for value in approval["payload"]["question_types"]]
@@ -428,6 +466,7 @@ class ReadingStudioService:
                 ordinals,
                 selected_difficulty,
                 selected_types,
+                persist=False,
             )
             if unit.status != UnitStatus.COMPLETED
         ]
@@ -446,14 +485,24 @@ class ReadingStudioService:
             )
         )
         job_id = str(uuid4())
-        selected_batch_size = batch_size or self.config.batch_size
-        selected_concurrency = concurrency or self.config.concurrency
+        selected_batch_size = self.config.batch_size if batch_size is None else batch_size
+        selected_concurrency = self.config.concurrency if concurrency is None else concurrency
         if not 1 <= selected_batch_size <= 100:
             raise ValueError("batch_size must be between 1 and 100")
         if not 1 <= selected_concurrency <= 8:
             raise ValueError("concurrency must be between 1 and 8")
+        if not units:
+            raise ValueError("没有可处理的单元，请刷新后重新选择")
+        limit = min(selected_batch_size, self.config.max_units_per_run)
+        if len(units) > limit:
+            raise ValueError(
+                f"本次选择了 {len(units)} 个待处理单元，超过 batch_size 或运行上限 {limit}，"
+                "请缩小范围后分批提交。尚未启动生成。"
+            )
         payload = {
             "unit_ids": [unit.id for unit in units],
+            "sample_id": approval["payload"]["unit_id"],
+            "sample_version": approval["payload"]["package_version"],
             "ordinals": [unit.ordinal for unit in units],
             "batch_size": selected_batch_size,
             "concurrency": selected_concurrency,
@@ -467,18 +516,66 @@ class ReadingStudioService:
                 "queued",
                 payload,
                 idempotency_key=idempotency_key,
+                bind_units=payload["unit_ids"],
+                configured=units,
+                active_limit=self.config.max_active_jobs,
+                approved_sample=(approval["payload"]["unit_id"], approval["payload"]["package_version"]),
             )
+        except CapacityExceeded as exc:
+            raise QueueLimitError(str(exc)) from exc
         except IntegrityError:
             # Another request with the same key won the race; reuse its job.
             if not idempotency_key:
                 raise
-            existing = self.queue.find_by_idempotency_key(idempotency_key)
+            existing = self.queue.find_active_by_key(idempotency_key)
             if existing is None:  # pragma: no cover - the winner is committed
                 raise
             return self.repository.get_job(existing.id)
-        self.repository.assign_units_to_job(payload["unit_ids"], job_id)
         return self.repository.get_job(job_id)
     def run_job(self, job_id: str, *, question_index: QuestionIndex | None = None):
+        if owns_job(job_id):
+            return self._run_claimed(job_id, question_index)
+
+        # Synchronous commands use the same fencing token as a background worker.
+        from .worker import Heartbeat
+
+        worker_id = new_worker_id("cli")
+        job = self.queue.claim(worker_id, kinds=(READING_KIND,), job_id=job_id)
+        if job is None:
+            raise ValueError("作业已由其他执行器领取或当前不可运行")
+        heartbeat = Heartbeat(self.queue, job_id, worker_id)
+        heartbeat.attempt = job.attempts
+        heartbeat.start()
+        error = None
+        try:
+            with owned_by(self.database, job):
+                return self._run_claimed(job_id, question_index)
+        except Exception as exc:
+            error = f"cli_failed:{type(exc).__name__}"
+            raise
+        finally:
+            heartbeat.stop()
+            if not heartbeat.lost:
+                current = self.queue.get(job_id)
+                status = ("failed" if error else "completed") if current and current.status == "running" else None
+                self.queue.release(job_id, worker_id, status=status, attempt=job.attempts, error_code=error)
+
+    def _run_claimed(self, job_id: str, question_index: QuestionIndex | None):
+        job = self.repository.get_job(job_id)
+        if job and job["payload"].get("sample_version"):
+            approval = self.current_approval(job["corpus_id"])
+            if (
+                not approval
+                or approval["payload"]["unit_id"] != job["payload"]["sample_id"]
+                or approval["payload"]["package_version"] != job["payload"]["sample_version"]
+            ):
+                from .batch_runner import BatchRunSummary
+
+                self.repository.update_job(
+                    job_id, status="blocked", expected="running",
+                    payload={**job["payload"], "error": "样篇批准已失效，重新核对样篇后再继续"},
+                )
+                return BatchRunSummary(job_id=job_id, blocked=True)
         summary = BatchRunner(
             self.config,
             self.repository,
@@ -587,6 +684,11 @@ class ReadingStudioService:
                     pass
                 else:
                     row["package"] = package
+                    row["package_version"] = package_digest(package)
+                    row["outdated"] = bool(
+                        payload.get("package_version") and
+                        payload["package_version"] != row["package_version"]
+                    )
                     row["title"] = package.passage.title
                     row["questions"] = sum(
                         len(group.questions) for group in package.question_groups
@@ -596,6 +698,7 @@ class ReadingStudioService:
         pending = [row for row in rows if row["sample"]["status"] == "pending"]
         return {
             "rows": rows,
+            "automatic_rejections": self.repository.rejected_units(),
             "pending": pending,
             "decided": [row for row in rows if row["sample"]["status"] != "pending"],
             "totals": {
@@ -607,17 +710,27 @@ class ReadingStudioService:
         }
 
     def decide_sample(
-        self, unit_id: str, *, approved: bool, note: str = ""
+        self, unit_id: str, *, approved: bool, note: str = "", package_version: str | None = None
     ) -> dict[str, Any]:
+        with self.store.question_gate():
+            return self._decide_checked(unit_id, approved, note, package_version)
+
+    def _decide_checked(self, unit_id, approved, note, package_version):
         sample = self.repository.get_review_sample(unit_id)
         if sample is None:
             raise KeyError(f"Unit {unit_id} is not in the review queue")
+        package = self.load_package(unit_id)
+        if package_version is not None and package_version != package_digest(package):
+            raise PackageUnavailable("题包已更新，请刷新后重新审阅")
+        if approved and not package.quality_report.passed:
+            raise PackageUnavailable("自动质检未通过，不能人工放行")
         status = "passed" if approved else "failed"
         self.repository.decide_review_sample(
             unit_id,
             status=status,
             decision="approve" if approved else "rework",
             note=note,
+            package=package,
         )
         return {"unit_id": unit_id, "status": status, "note": note}
 
@@ -625,9 +738,11 @@ class ReadingStudioService:
         job = self.repository.get_job(job_id)
         if job is None:
             raise KeyError(f"Unknown job: {job_id}")
-        if job["status"] == "paused":
-            self.repository.update_job(job_id, status="queued", payload=job["payload"])
-        self.repository.recover_interrupted_units()
+        if job["status"] in {"paused", "blocked"}:
+            if not self.queue.resume(job_id, active_limit=self.config.max_active_jobs):
+                raise ValueError("原任务尚未释放，请稍后重试")
+        elif job["status"] != "queued":
+            raise ValueError("该状态不能直接继续，请检查任务或重试失败单元")
         return self.run_job(job_id)
 
     def retry_job(self, job_id: str, *, failed_only: bool = True):
@@ -640,10 +755,20 @@ class ReadingStudioService:
         return self.create_job(job["corpus_id"], [unit.ordinal for unit in units])
 
     def load_package(self, unit_id: str) -> ReadingPackage:
+        sample = self.repository.get_review_sample(unit_id)
+        revision = json.loads(sample["payload"]).get("active_revision") if sample else None
+        if revision:
+            package = ReadingPackage.model_validate_json(self.repository.practice_snapshot(unit_id, revision))
+            if package.unit.id != unit_id:
+                raise PackageUnavailable("修订稿与单元不匹配")
+            return package
         path = self.store._destination(Path("packages") / f"{unit_id}.json")
         if not path.is_file():
             raise FileNotFoundError(f"Package not found for unit {unit_id}")
-        return ReadingPackage.model_validate_json(path.read_text(encoding="utf-8"))
+        package = ReadingPackage.model_validate_json(path.read_text(encoding="utf-8"))
+        if package.unit.id != unit_id:
+            raise PackageUnavailable("题包与单元不匹配")
+        return package
 
     def export_job(
         self,
@@ -656,7 +781,7 @@ class ReadingStudioService:
         if job is None:
             raise KeyError(f"Unknown job: {job_id}")
         packages = [
-            self.load_package(unit.id)
+            self.deliverable_package(unit.id)
             for unit in self.repository.list_job_units(job_id)
             if unit.status == UnitStatus.COMPLETED
         ]

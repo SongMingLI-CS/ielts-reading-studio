@@ -80,3 +80,17 @@ def test_technical_handoff_preserves_official_source_and_version(client, web_ser
     assert response.status_code == 201
     assert calls[0]['sourceUrl'] == 'https://numpy.org/doc/stable/'
     assert '2.5' in calls[0]['question']
+
+
+def test_bridge_shows_what_will_leave_before_creating_a_conversation(client, web_service):
+    from bs4 import BeautifulSoup
+
+    configure(web_service)
+    page = BeautifulSoup(client.get("/knowledge").text, "html.parser")
+    form = page.find(id="scholar-form")
+    assert form.select_one('input[name="confirm_share"][required]')
+    assert form.select_one(".scholar-destination")
+    assert form.select_one(".scholar-source")
+    assert "请求编号" in form.get_text()
+    assert "文档版本" in form.get_text()
+    assert "材料标题" in form.get_text()

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import os
+import sqlite3
 import tempfile
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -108,39 +112,15 @@ def backup_download(
     os.close(handle)
     archive_path = Path(name)
 
-    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
-        database_copy = archive_path.with_name(f"{archive_path.name}.db")
-        _snapshot_database(facts["database"], database_copy)
-        if database_copy.exists():
-            archive.write(database_copy, "state.db")
-            database_copy.unlink()
-        for root in (facts["output_dir"], facts["input_dir"]):
-            if not root.is_dir():
-                continue
-            base = root.name
-            for child in sorted(root.rglob("*")):
-                if not child.is_file():
-                    continue
-                if child.name.endswith(("-wal", "-shm")):
-                    continue  # covered by the snapshot
-                if ".uploads" in child.parts:
-                    continue
-                archive.write(child, f"{base}/{child.relative_to(root)}")
-        archive.writestr(
-            "BACKUP-README.txt",
-            "\n".join(
-                [
-                    "IELTS Reading Studio backup",
-                    f"created: {now.isoformat(timespec='seconds')}",
-                    "",
-                    "included : state.db (consistent snapshot), output/, input/",
-                    "excluded : .env, .env.web and any other secret file",
-                    "",
-                    "restore  : stop the service, unpack this archive over the project",
-                    "           directory, then start the service again.",
-                ]
-            ),
-        )
+    try:
+        with (
+            tempfile.TemporaryDirectory(prefix="ielts-backup-snapshot-") as tmp,
+            zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive,
+        ):
+            _write_archive(facts, archive, Path(tmp), now)
+    except BaseException:
+        archive_path.unlink(missing_ok=True)
+        raise
 
     return FileResponse(
         archive_path,
@@ -148,3 +128,61 @@ def backup_download(
         filename=f"ielts-reading-studio-{stamp}.zip",
         background=BackgroundTask(archive_path.unlink, missing_ok=True),
     )
+
+
+def _archive_sources(root: Path):
+    if not root.is_dir() or root.is_symlink():
+        return
+    for child in sorted(root.rglob("*")):
+        relative = child.relative_to(root)
+        if not child.is_file() or child.is_symlink() or not child.resolve().is_relative_to(root.resolve()):
+            continue
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        name = child.name.casefold()
+        if name.endswith(("-wal", "-shm", "-journal", ".tmp", ".upload", ".key", ".pem", ".pfx", ".env")):
+            continue
+        if name in {"credentials.json", "secrets.json", "secrets.yaml"} or ".tmp." in name:
+            continue
+        yield child, relative.as_posix()
+
+
+def _write_archive(facts, archive, temporary, now):
+    primary = facts["database"].resolve()
+    databases = []
+
+    def add_db(path: Path, arcname: str):
+        target = temporary / f"db-{len(databases)}.sqlite3"
+        _snapshot_database(path, target)
+        if not target.exists():
+            raise FileNotFoundError("备份期间数据库不可用，未生成备份包")
+        with closing(sqlite3.connect(target.as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise ValueError("数据库快照校验未通过，请检查磁盘和原数据库")
+        with target.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        databases.append({"path": arcname, "bytes": target.stat().st_size, "sha256": digest})
+        archive.write(target, arcname)
+
+    add_db(primary, "state.db")
+    for base in ("output", "input"):
+        for path, relative in _archive_sources(facts[f"{base}_dir"]):
+            if path.samefile(primary):
+                continue
+            name = f"{base}/{relative}"
+            if path.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
+                add_db(path, name)
+            else:
+                archive.write(path, name)
+    archive.writestr("BACKUP-MANIFEST.json", json.dumps({
+        "format": 2, "created": now.isoformat(), "primary": "state.db",
+        "consistency": "per-database", "databases": databases,
+    }, ensure_ascii=False, indent=2))
+    archive.writestr("BACKUP-README.txt", (
+        "每个数据库分别通过 SQLite 备份和快速校验。各库与附件的快照时间可能不同。\n"
+        "恢复前先停止网页、命令行和所有工作进程，保留原目录副本。解压至空目录，"
+        "按 BACKUP-MANIFEST.json 校验长度、摘要和数据库完整性。\n"
+        "把 state.db 放到目标配置的 database_path，映射 input/、output/ 到对应配置目录。"
+        "不得把旧 WAL 或 SHM 与快照混用。检查记录、原文和分书产物后再启用写入。\n"
+        "本包包含源文件、学习历史及模型产物，请按敏感资料保管。\n"
+    ))

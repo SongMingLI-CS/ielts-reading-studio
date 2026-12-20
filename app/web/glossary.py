@@ -43,6 +43,9 @@ HANDLER_FAILED_HINT = (
 )
 #: 小说组件 run_status.json 的 outcome → 人话（任务页与情境小说页共用一套说法）。
 NOVEL_OUTCOME_LABELS = {
+    "ok": "本次成功",
+    "missing_summary": "本次缺少可信的运行摘要",
+    "nothing_pending": "所选范围没有待处理章节",
     "completed": "本次全部成功",
     "no_chapters": "本次没有章节通过质量检查",
     "failed": "本次有章节失败",

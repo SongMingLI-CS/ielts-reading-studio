@@ -8,11 +8,22 @@
   const result = dialog.querySelector('.scholar-result');
   const submit = form.querySelector('[type="submit"]');
   let selected = '';
-  let source = '';
+  const source = location.pathname;
+  const confirm = form.elements.confirm_share;
+  const fields = [form.elements.title, form.elements.text, form.elements.question];
+  const reader = document.querySelector('[data-learning-reader]');
+  let documentUrl = '';
+  let version = '';
   let busy = false;
   let requestId = null;
   let previousPayload = '';
   let selectedSourceUrl = '';
+  function requireConfirmation() {
+    confirm.checked = false;
+    result.hidden = true;
+    status.textContent = '';
+  }
+  fields.forEach(field => field.addEventListener('input', requireConfirmation));
   launch.hidden = false;
   document.addEventListener('selectionchange', () => {
     if (dialog.open) return;
@@ -29,12 +40,19 @@
     }
   });
   launch.addEventListener('click', () => {
-    form.elements.title.value = (document.querySelector('main h1')?.textContent || document.title).trim().slice(0, 200);
-    if (selected) form.elements.text.value = selected;
-    source = location.pathname + location.search + location.hash;
-    dialog.querySelector('.scholar-source').textContent = '来源：' + location.origin + source;
-    status.textContent = '';
-    result.hidden = true;
+    if (busy) return;
+    if (!form.elements.title.value) {
+      form.elements.title.value = (document.querySelector('main h1')?.textContent || document.title).trim().slice(0, 200);
+    }
+    if (selected) {
+      form.elements.text.value = selected;
+      selected = '';
+    }
+    documentUrl = selectedSourceUrl || reader?.dataset.sourceUrl || '';
+    version = reader?.dataset.version || '';
+    const shown = documentUrl || location.origin + source;
+    dialog.querySelector('.scholar-source').textContent = '来源 ' + shown + (version ? ' · 文档版本 ' + version : '');
+    requireConfirmation();
     dialog.showModal();
     (form.elements.text.value ? form.elements.question : form.elements.text).focus();
   });
@@ -44,19 +62,25 @@
     event.preventDefault();
     if (busy || !form.reportValidity()) return;
     const payload = { title: form.elements.title.value.trim(), text: form.elements.text.value.trim(), question: form.elements.question.value.trim(), source_path: source };
-    const documentReader = document.querySelector('[data-learning-reader]');
-    if (documentReader) {
-      payload.document_url = selectedSourceUrl || documentReader.dataset.sourceUrl || '';
-      payload.document_version = documentReader.dataset.version || '';
+    if (reader) {
+      payload.document_url = documentUrl;
+      payload.document_version = version;
     }
-    if (!payload.text || payload.text.length > 12000 || !payload.question || payload.question.length > 2000) {
-      status.textContent = '请填写原文和问题；原文最多 12,000 字，问题最多 2,000 字。';
+    if (!payload.title || !payload.text || payload.text.length > 12000 || !payload.question || payload.question.length > 2000) {
+      status.textContent = '请填写标题、原文和问题。原文最多 12,000 字，问题最多 2,000 字。';
       return;
     }
     const signature = JSON.stringify(payload);
+    if (!window.crypto?.randomUUID) {
+      status.textContent = '当前环境无法生成请求编号，请在本机或安全连接中打开。内容已保留。';
+      return;
+    }
     if (!requestId || signature !== previousPayload) requestId = crypto.randomUUID();
     previousPayload = signature;
     busy = true;
+    fields.forEach(field => { field.readOnly = true; });
+    launch.disabled = true;
+    confirm.disabled = true;
     submit.disabled = true;
     form.setAttribute('aria-busy', 'true');
     status.textContent = '正在创建研究对话…';
@@ -68,6 +92,9 @@
       });
       const data = await response.json();
       if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '创建失败，请重试。');
+      if (new URL(data.url, location.href).origin !== new URL(result.href).origin) {
+        throw new Error('对话地址与预览不一致，请核对服务配置。');
+      }
       result.href = data.url;
       result.hidden = false;
       status.textContent = '研究对话已创建，原文和问题已保存。点击「打开研究对话」继续。';
@@ -76,6 +103,9 @@
       status.textContent = error.name === 'TimeoutError' ? '连接超时，内容仍保留在这里，请重试。' : error.message || '暂时无法连接，请重试。';
     } finally {
       busy = false;
+      fields.forEach(field => { field.readOnly = false; });
+      launch.disabled = false;
+      confirm.disabled = false;
       submit.disabled = false;
       form.removeAttribute('aria-busy');
     }

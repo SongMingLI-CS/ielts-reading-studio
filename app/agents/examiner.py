@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextvars import ContextVar
 from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
@@ -45,10 +46,11 @@ class ExaminerAgent:
         self.provider = provider
         self.config = config
         self.results: list[ModelResult] = []
+        self._latest: ContextVar[ModelResult | None] = ContextVar("model_result", default=None)
 
     @property
     def last_result(self) -> ModelResult | None:
-        return self.results[-1] if self.results else None
+        return self._latest.get()
 
     def review_passage(
         self,
@@ -160,6 +162,7 @@ class ExaminerAgent:
 
     def _call(self, request: ModelRequest, model_type: type[BaseModel]):
         result = self.provider.complete_json(request)
+        self._latest.set(result)
         self.results.append(result)
         try:
             return model_type.model_validate(result.payload)

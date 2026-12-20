@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import AppConfig
+from app.novel_paths import current_novel_root
 
 from .normalize import kind_of, resolve_level, resolve_pos
 
@@ -42,9 +43,10 @@ def _fingerprint(root: Path) -> str:
     except OSError:
         stamp = "none"
     try:
-        files = sorted(chapters.glob("*.json"))
-        newest = max((item.stat().st_mtime_ns for item in files), default=0)
-        stamp += f":{len(files)}:{newest}"
+        files = sorted(chapters.glob("*.json"))[-_MAX_CONTEXT_CHAPTERS:]
+        for item in [*files, root / "index_entries.json"]:
+            info = item.stat()
+            stamp += f":{item.name}:{info.st_mtime_ns}:{info.st_size}"
     except OSError:
         stamp += ":none"
     return stamp
@@ -142,7 +144,7 @@ def _term_row(
 
 def load_novel_terms(config: AppConfig) -> dict[str, Any]:
     """小说侧的全部知识点条目（含可用性与统计）。"""
-    root = config.output_dir / "context-novel"
+    root = current_novel_root(config)
     empty = {
         "available": False,
         "terms": [],
@@ -150,7 +152,7 @@ def load_novel_terms(config: AppConfig) -> dict[str, Any]:
         "chapter_count": 0,
         "raw_count": 0,
     }
-    if not (root / "glossary.json").is_file():
+    if root is None or not (root / "glossary.json").is_file():
         return empty
     cache_key = f"{root}:{_fingerprint(root)}"
     with _LOCK:

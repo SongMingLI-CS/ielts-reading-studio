@@ -12,7 +12,7 @@ from starlette.requests import Request
 from app.cli import parse_range
 from app.models import Difficulty, QuestionType, UnitStatus
 from app.pipeline.novel_runner import failure_hint, failure_label
-from app.pipeline.queue import QueueLimitError
+from app.pipeline.queue import ACTIVE_STATUSES, SAMPLE_KIND, QueueLimitError
 from app.pipeline.service import ReadingStudioService
 from app.pipeline.tasks import queue_sample, queue_status_for, sample_status_path
 from app.planning.units import DEFAULT_QUESTION_TYPES, default_question_types
@@ -54,12 +54,18 @@ def _ordinal_span(ordinals: list[int]) -> str:
 
 def _sample_status(service: ReadingStudioService, corpus_id: str) -> dict[str, Any] | None:
     path = sample_status_path(service, corpus_id)
-    if not path.is_file():
-        return None
+    job = service.queue.latest_for_output(SAMPLE_KIND, str(path))
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        result = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
+        result = None
+    if not isinstance(result, dict):
+        result = None
+    if job and (job.status in ACTIVE_STATUSES or not result or result.get("job_id") != job.id
+                or job.status == "cancelled" or result.get("status") in {"running", "queued"}):
+        return {"job_id": job.id, "status": job.status, "difficulty": job.payload.get("difficulty"),
+                "question_types": job.payload.get("question_types", [])}
+    return result
 
 
 def _batch_idempotency_key(
@@ -396,7 +402,7 @@ def _novel_run_report(service: ReadingStudioService, payload: dict[str, Any]) ->
         data = json.loads(resolved.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or data.get("run_id") != payload.get("run_id"):
         return None
     reason = str(data.get("failure_reason") or "")
     return {
@@ -553,9 +559,12 @@ def resume_job(
     job = service.repository.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
-    if not service.queue.resume(job_id):
+    try:
+        resumed = service.queue.resume(job_id, active_limit=service.config.max_active_jobs)
+    except QueueLimitError as exc:
+        raise HTTPException(429, str(exc)) from exc
+    if not resumed:
         raise HTTPException(status_code=409, detail="当前状态不能继续")
-    service.repository.recover_interrupted_units()
     return RedirectResponse(f"/jobs/{job_id}", status_code=303)
 
 

@@ -8,13 +8,14 @@ format in one place so both sides agree.
 from __future__ import annotations
 
 import datetime as dt
-import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from app.config import redact_secrets
-from app.models import Difficulty, QuestionType
+from app.models import Difficulty, QuestionType, UnitStatus
 from app.pipeline.queue import SAMPLE_KIND, JobQueue, QueueJob
+from app.storage.artifacts import ArtifactStore
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids an import cycle
     from app.pipeline.service import ReadingStudioService
@@ -27,8 +28,7 @@ def sample_status_path(service: ReadingStudioService, corpus_id: str) -> Path:
 
 
 def _write_status(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    ArtifactStore(path.parent).write_json(path.name, payload)
 
 
 def sample_idempotency_key(
@@ -52,9 +52,12 @@ def queue_sample(
         "difficulty": difficulty.value,
         "question_types": [value.value for value in question_types],
     }
+    identifier = str(uuid4())
     job = service.queue.enqueue(
+        job_id=identifier, active_limit=service.config.max_active_jobs, exclusive_output=True,
         corpus_id=corpus_id,
         payload={
+            "run_id": identifier,
             "corpus_id": corpus_id,
             "difficulty": difficulty.value,
             "question_types": record["question_types"],
@@ -63,7 +66,6 @@ def queue_sample(
         kind=SAMPLE_KIND,
         idempotency_key=sample_idempotency_key(corpus_id, difficulty, question_types),
     )
-    _write_status(sample_status_path(service, corpus_id), {**record, "status": "queued"})
     return job
 
 
@@ -72,16 +74,17 @@ def run_sample_task(service: ReadingStudioService, payload: dict[str, Any]) -> N
 
     corpus_id = str(payload["corpus_id"])
     record = {
+        "job_id": payload.get("run_id"),
         "difficulty": payload["difficulty"],
         "question_types": list(payload["question_types"]),
     }
-    status_path = Path(payload.get("status_path") or sample_status_path(service, corpus_id))
+    status_path = sample_status_path(service, corpus_id)
     _write_status(
         status_path,
         {**record, "status": "running", "started_at": dt.datetime.now(dt.UTC).isoformat()},
     )
     try:
-        service.generate_sample(
+        result = service.generate_sample(
             corpus_id,
             Difficulty(payload["difficulty"]),
             [QuestionType(value) for value in payload["question_types"]],
@@ -97,10 +100,14 @@ def run_sample_task(service: ReadingStudioService, payload: dict[str, Any]) -> N
             },
         )
         raise
-    _write_status(
-        status_path,
-        {**record, "status": "completed", "finished_at": dt.datetime.now(dt.UTC).isoformat()},
-    )
+    outcome = result.status if result is not None else UnitStatus.FAILED
+    _write_status(status_path, {
+        **record, "status": outcome.value, "unit_id": getattr(result, "unit_id", None),
+        "error_code": getattr(result, "error_code", None),
+        "finished_at": dt.datetime.now(dt.UTC).isoformat(),
+    })
+    if outcome != UnitStatus.COMPLETED:
+        raise RuntimeError(f"Sample ended in state {outcome.value}")
 
 
 def queue_status_for(service: ReadingStudioService, job_id: str) -> dict[str, Any]:

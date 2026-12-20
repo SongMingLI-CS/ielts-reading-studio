@@ -18,10 +18,10 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import func, insert, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, func, insert, literal_column, select, update
 
-from app.storage.database import Database, jobs
+from app.storage.database import Database, jobs, worker_signals
+from app.storage.repositories import Repository
 
 QUEUED = "queued"
 RUNNING = "running"
@@ -45,7 +45,7 @@ NOVEL_KIND = "novel_component"
 
 #: Statuses a worker's heartbeat may extend a lease for. A paused job is still owned by
 #: the worker that is finishing its current stage, so its lease keeps being renewed.
-LEASABLE_STATUSES = frozenset({QUEUED, RUNNING, PAUSED})
+LEASABLE_STATUSES = frozenset({QUEUED, RUNNING, PAUSED, BLOCKED})
 
 
 def utcnow() -> dt.datetime:
@@ -99,7 +99,7 @@ class QueueJob:
         if self.status == PAUSED:
             return "已暂停"
         if self.status == BLOCKED:
-            return "已阻塞（检查密钥或余额）"
+            return "已阻塞（请查看任务原因）"
         if self.status == CANCELLED:
             return "已取消"
         if self.status == FAILED:
@@ -147,6 +147,33 @@ class JobQueue:
         self.lease_seconds = lease_seconds
 
     # ---------------------------------------------------------------- enqueue
+    def announce(
+        self, worker_id: str, kinds: tuple[str, ...], *, at: dt.datetime | None = None
+    ) -> None:
+        """Advertise capabilities for 45s, independently of current job leases."""
+        now = at or utcnow()
+        with self.database.engine.begin() as conn:
+            conn.execute(delete(worker_signals).where(
+                (worker_signals.c.worker_id == worker_id) | (worker_signals.c.expires_at <= _store(now))
+            ))
+            if kinds:
+                conn.execute(insert(worker_signals), [
+                    {"worker_id": worker_id, "kind": kind,
+                     "expires_at": _store(now + dt.timedelta(seconds=45))}
+                    for kind in set(kinds)
+                ])
+
+    def withdraw(self, worker_id: str) -> None:
+        with self.database.engine.begin() as conn:
+            conn.execute(delete(worker_signals).where(worker_signals.c.worker_id == worker_id))
+
+    def has_consumers(self, kinds: tuple[str, ...]) -> bool:
+        with self.database.engine.connect() as conn:
+            active = conn.execute(select(worker_signals.c.kind).where(
+                worker_signals.c.expires_at > _store(utcnow())
+            ).distinct()).scalars()
+            return set(kinds).issubset(active)
+
     def enqueue(
         self,
         *,
@@ -156,41 +183,53 @@ class JobQueue:
         job_id: str | None = None,
         status: str = QUEUED,
         idempotency_key: str | None = None,
+        active_limit: int | None = None,
+        exclusive_output: bool = False,
     ) -> QueueJob:
-        """Insert a job, reusing the existing row when the idempotency key repeats."""
-
-        if idempotency_key:
-            existing = self.find_by_idempotency_key(idempotency_key)
-            if existing is not None:
-                if existing.status not in TERMINAL_STATUSES:
-                    return existing
-                # The previous run finished: free the key so this request can start a
-                # fresh job instead of being folded into the old one.
-                self.clear_idempotency_key(existing.id)
+        """Resolve retries and reserve capacity and output in a single short transaction."""
         identifier = job_id or str(uuid.uuid4())
         values = {
-            "id": identifier,
-            "corpus_id": corpus_id,
-            "status": status,
-            "kind": kind,
+            "id": identifier, "corpus_id": corpus_id, "status": status, "kind": kind,
             "payload": json.dumps(payload or {}, ensure_ascii=False),
             "idempotency_key": idempotency_key,
         }
-        try:
-            with self.database.engine.begin() as connection:
-                connection.execute(insert(jobs).values(**values))
-        except IntegrityError:
-            # Two requests raced with the same key: the unique index picked a winner.
-            if not idempotency_key:
-                raise
-            existing = self.find_by_idempotency_key(idempotency_key)
-            if existing is None:  # pragma: no cover - the winner must be visible now
-                raise
-            return existing
-        job = self.get(identifier)
-        if job is None:  # pragma: no cover - the insert just happened
-            raise RuntimeError("job disappeared right after insert")
-        return job
+        with self.database.engine.begin() as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            if idempotency_key:
+                matching = jobs.c.idempotency_key == idempotency_key
+                previous = connection.execute(select(jobs).where(matching)).mappings().first()
+                if previous is not None:
+                    if previous["status"] not in TERMINAL_STATUSES:
+                        return _to_job(previous)
+                    connection.execute(update(jobs).where(matching).values(idempotency_key=None))
+            if exclusive_output:
+                path = (payload or {}).get("status_path")
+                if not path:
+                    raise ValueError("Exclusive jobs must identify their status output")
+                current = connection.scalar(select(jobs.c.id).where(
+                    jobs.c.kind == kind, jobs.c.status.in_(ACTIVE_STATUSES),
+                    func.json_extract(jobs.c.payload, "$.status_path") == path,
+                ).limit(1))
+                if current:
+                    raise QueueLimitError("该材料已有任务，请待其结束或取消后重试")
+            if active_limit is not None and status in {RUNNING, QUEUED}:
+                count = connection.scalar(select(func.count()).select_from(jobs).where(
+                    jobs.c.status.in_((RUNNING, QUEUED))
+                ))
+                if count >= active_limit:
+                    raise QueueLimitError("当前任务队列已满，请稍后重试")
+            connection.execute(insert(jobs).values(**values))
+            row = connection.execute(select(jobs).where(jobs.c.id == identifier)).mappings().one()
+            return _to_job(row)
+
+    def latest_for_output(self, kind: str, path: str) -> QueueJob | None:
+        """Prefer a live reservation. SQLite rowid breaks ties in second precision dates."""
+        with self.database.engine.connect() as connection:
+            row = connection.execute(select(jobs).where(
+                jobs.c.kind == kind, func.json_extract(jobs.c.payload, "$.status_path") == path,
+            ).order_by(jobs.c.status.in_(ACTIVE_STATUSES).desc(), jobs.c.created_at.desc(),
+                       literal_column("rowid").desc()).limit(1)).mappings().first()
+        return _to_job(row) if row else None
 
     def find_by_idempotency_key(self, key: str) -> QueueJob | None:
         with self.database.engine.connect() as connection:
@@ -241,7 +280,9 @@ class JobQueue:
         return _to_job(row) if row is not None else None
 
     # ------------------------------------------------------------- claim/lease
-    def claim(self, worker_id: str, *, kinds: tuple[str, ...] | None = None) -> QueueJob | None:
+    def claim(
+        self, worker_id: str, *, kinds: tuple[str, ...] | None = None, job_id: str | None = None,
+    ) -> QueueJob | None:
         """Atomically take the oldest queued job; ``None`` when nothing is claimable.
 
         The ``status = queued`` predicate inside the UPDATE is what makes the claim
@@ -254,6 +295,8 @@ class JobQueue:
             candidate = select(jobs.c.id).where(jobs.c.status.in_(CLAIMABLE_STATUSES))
             if kinds:
                 candidate = candidate.where(jobs.c.kind.in_(kinds))
+            if job_id is not None:
+                candidate = candidate.where(jobs.c.id == job_id)
             candidate = candidate.order_by(jobs.c.created_at, jobs.c.id).limit(1)
             row = connection.execute(candidate).first()
             if row is None:
@@ -275,7 +318,7 @@ class JobQueue:
                 return None
         return self.get(row.id)
 
-    def heartbeat(self, job_id: str, worker_id: str) -> bool:
+    def heartbeat(self, job_id: str, worker_id: str, *, attempt: int | None = None) -> bool:
         """Extend the lease of a job this worker still owns."""
 
         now = utcnow()
@@ -286,6 +329,8 @@ class JobQueue:
                     jobs.c.id == job_id,
                     jobs.c.worker_id == worker_id,
                     jobs.c.status.in_(LEASABLE_STATUSES),
+                    jobs.c.lease_expires_at > _store(now),
+                    jobs.c.attempts == attempt if attempt is not None else True,
                 )
                 .values(
                     heartbeat_at=_store(now),
@@ -302,6 +347,7 @@ class JobQueue:
         *,
         status: str | None = None,
         error_code: str | None = None,
+        attempt: int | None = None,
     ) -> bool:
         """Give the job back: clear the lease, optionally forcing a final status.
 
@@ -322,7 +368,12 @@ class JobQueue:
         with self.database.engine.begin() as connection:
             result = connection.execute(
                 update(jobs)
-                .where(jobs.c.id == job_id, jobs.c.worker_id == worker_id)
+                .where(
+                    jobs.c.id == job_id, jobs.c.worker_id == worker_id,
+                    jobs.c.lease_expires_at > _store(utcnow()),
+                    jobs.c.attempts == attempt if attempt is not None else True,
+                    jobs.c.status == RUNNING if status is not None else True,
+                )
                 .values(**values)
             )
         return result.rowcount == 1
@@ -331,46 +382,40 @@ class JobQueue:
         """Requeue jobs whose worker disappeared; fail the ones that keep dying."""
 
         now = _store(utcnow())
-        reclaimed: list[str] = []
+        reclaimed = []
         with self.database.engine.begin() as connection:
-            rows = (
-                connection.execute(
-                    select(jobs.c.id, jobs.c.attempts).where(
-                        jobs.c.status == RUNNING,
-                        jobs.c.lease_expires_at.is_not(None),
-                        jobs.c.lease_expires_at < now,
-                    )
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                select(jobs.c.id, jobs.c.attempts, jobs.c.status).where(
+                    jobs.c.worker_id.is_not(None), jobs.c.lease_expires_at <= now,
                 )
-                .mappings()
-                .all()
-            )
+            ).mappings().all()
             for row in rows:
-                exhausted = row["attempts"] >= max_attempts
-                connection.execute(
-                    update(jobs)
-                    .where(jobs.c.id == row["id"], jobs.c.status == RUNNING)
-                    .values(
-                        status=FAILED if exhausted else QUEUED,
-                        worker_id=None,
-                        lease_expires_at=None,
-                        heartbeat_at=None,
-                        error_code="worker_lease_expired",
-                        updated_at=func.now(),
-                    )
-                )
-                reclaimed.append(row["id"])
+                status = row["status"]
+                if status == RUNNING:
+                    status = FAILED if row["attempts"] >= max_attempts else QUEUED
+                connection.execute(update(jobs).where(
+                    jobs.c.id == row["id"], jobs.c.attempts == row["attempts"],
+                    jobs.c.lease_expires_at <= now,
+                ).values(
+                    status=status, worker_id=None, lease_expires_at=None, heartbeat_at=None,
+                    error_code="worker_lease_expired" if row["status"] == RUNNING else jobs.c.error_code,
+                    updated_at=func.now(),
+                ))
+                if row["status"] in {RUNNING, PAUSED, BLOCKED}:
+                    Repository.rewind(connection, row["id"])
+                    reclaimed.append(row["id"])
         return reclaimed
 
-    # ------------------------------------------------------------ user actions
     def request_pause(self, job_id: str) -> bool:
         """Stop claiming new units; an in-flight stage finishes and saves first."""
 
         return self._set_status(job_id, {QUEUED, RUNNING}, PAUSED)
 
-    def resume(self, job_id: str) -> bool:
+    def resume(self, job_id: str, *, active_limit: int | None = None) -> bool:
         """Hand a paused or blocked job back to the queue."""
 
-        return self._set_status(job_id, {PAUSED, BLOCKED}, QUEUED)
+        return self._set_status(job_id, {PAUSED, BLOCKED}, QUEUED, active_limit=active_limit)
 
     def cancel(self, job_id: str) -> bool:
         return self._set_status(
@@ -387,16 +432,28 @@ class JobQueue:
         target: str,
         *,
         extra: dict[str, Any] | None = None,
+        active_limit: int | None = None,
     ) -> bool:
         values: dict[str, Any] = {"status": target, "updated_at": func.now()}
         values.update(extra or {})
         expected_statuses = sorted(expected)
         with self.database.engine.begin() as connection:
+            if target == QUEUED and active_limit is not None:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                if connection.scalar(select(func.count()).select_from(jobs).where(
+                    jobs.c.status.in_((RUNNING, QUEUED))
+                )) >= active_limit:
+                    raise QueueLimitError("当前任务队列已满，原任务仍保留，请稍后再继续")
             result = connection.execute(
                 update(jobs)
-                .where(jobs.c.id == job_id, jobs.c.status.in_(expected_statuses))
+                .where(
+                    jobs.c.id == job_id, jobs.c.status.in_(expected_statuses),
+                    jobs.c.worker_id.is_(None) if target == QUEUED else True,
+                )
                 .values(**values)
             )
+            if result.rowcount == 1 and target in {QUEUED, CANCELLED}:
+                Repository.rewind(connection, job_id)
         return result.rowcount == 1
 
     # -------------------------------------------------------------- reporting
@@ -410,7 +467,7 @@ class JobQueue:
         return {status: count for status, count in rows}
 
     def active_count(self) -> int:
-        """Jobs that still intend to run; used to enforce the global cap."""
+        """Includes paused and blocked reservations. Only running_count consumes capacity."""
 
         return sum(count for status, count in self.counts().items() if status in ACTIVE_STATUSES)
 

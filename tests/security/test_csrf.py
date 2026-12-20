@@ -212,10 +212,12 @@ def test_registered_unsafe_routes_accept_a_valid_token(web_service):
 
     assert unsafe, "应用应当存在状态变更路由"
     with TestClient(application) as client:
-        token = token_from_page(client)
         for route in unsafe:
+            # Logout rotates the session. Bootstrap the active session before each request.
+            token = token_from_page(client)
             path = re.sub(r"\{[^}]+\}", "sample-id", route.path)
-            response = client.post(path, headers={"X-CSRF-Token": token})
+            method = min(set(route.methods) & {"POST", "PUT", "PATCH", "DELETE"})
+            response = client.request(method, path, headers={"X-CSRF-Token": token})
             if response.status_code == 403:
                 code = str(response.json().get("code", ""))
                 assert not code.startswith("csrf_"), f"{route.path} 拒绝了合法令牌"

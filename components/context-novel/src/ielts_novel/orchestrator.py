@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -494,9 +495,11 @@ def commit_chapter(output: Path, glossary: GlossaryStore, chapter: Chapter, conv
     Callers serialise this through ``COMMIT_LOCK`` so concurrent chapters cannot corrupt the
     shared glossary, index page or spreadsheet.
     """
-    for paragraph in converted.paragraphs:
-        for term in paragraph.inserted_terms:
-            glossary.record_occurrence(VocabularyItem(**term.model_dump()), chapter.chapter_id)
+    glossary.record_chapter(chapter.chapter_id, [
+        VocabularyItem(**term.model_dump())
+        for paragraph in converted.paragraphs
+        for term in paragraph.inserted_terms
+    ])
     glossary_items = glossary.all()
     cumulative = {item.lemma: item.occurrence_count for item in glossary_items}
     chapter_json = output / "chapter_json" / f"第{chapter.chapter_id:04d}章.json"
@@ -540,14 +543,42 @@ def build_volume(output: Path, *, start: int, end: int, volume_index: int) -> Pa
     return export_volume_docx(chapters, target)
 
 
+def chunk_identity(chunk, catalog, protected_terms, config, *, context=None) -> str:
+    """Version only semantic inputs. Credentials and local paths stay out of the key."""
+    payload = {
+        "schema": 2, "source": chunk.model_dump(mode="json"),
+        "catalog": [item.model_dump(mode="json") for item in catalog],
+        "protected": sorted(protected_terms or []),
+        "model": config.deepseek_model, "review": config.deepseek_review_model,
+        "density": config.density.model_dump(mode="json"), "context": context,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _read_checkpoint(path, fingerprint):
+    if not path.is_file():
+        return None
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict) or saved.get("fingerprint") != fingerprint:
+            return None
+        converted = ConvertedChapter.model_validate(saved["chapter"])
+        usage = [UsageRecord.model_validate(item) for item in saved.get("usage", [])]
+        return converted, usage
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def process_single_chapter(chapter: Chapter, catalog: list[VocabularyItem], provider: ModelProvider, config: AppConfig, *, protected_terms: list[str] | None = None):
     output = config.output_dir
     output.mkdir(parents=True, exist_ok=True)
     progress = ProgressStore(output / "state.sqlite3", output / "progress.json")
     if not progress.claim(chapter.chapter_id):
-        raise RunLimitError(f"第 {chapter.chapter_id} 章已完成，默认跳过")
-    glossary = GlossaryStore(output / "state.sqlite3")
+        progress.close()
+        raise RunLimitError(f"第 {chapter.chapter_id} 章已完成或正在生成，默认跳过")
+    glossary = None
     try:
+        glossary = GlossaryStore(output / "state.sqlite3")
         chinese_chars = len(re.findall(r"[\u3400-\u9fff]", "".join(p.text for p in chapter.paragraphs)))
         desired = max(1, min(len(catalog), math.ceil(chinese_chars * config.density.target_per_500_chars / 500)))
         seen = {item.lemma for item in glossary.all()}
@@ -558,19 +589,28 @@ def process_single_chapter(chapter: Chapter, catalog: list[VocabularyItem], prov
         known_terms: dict[str, InsertedTerm] = {}
         checkpoint_dir = output / "chunk_checkpoints"
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        chapter_key = chunk_identity(chapter, catalog, protected_terms, config)
         for chunk_index, chunk in enumerate(chunks, 1):
+            targets, reviews = block_candidates(plan, chunk_index - 1)
+            fingerprint = chunk_identity(chunk, [], protected_terms, config, context={
+                "chapter": chapter_key,
+                "targets": [item.lemma for item in targets],
+                "reviews": [item.lemma for item in reviews],
+                "known": {k: v.model_dump(mode="json") for k, v in known_terms.items()},
+            })
             checkpoint = checkpoint_dir / f"chapter_{chapter.chapter_id:04d}_chunk_{chunk_index:02d}.json"
-            if checkpoint.exists():
-                saved = json.loads(checkpoint.read_text(encoding="utf-8"))
-                converted_part = ConvertedChapter.model_validate(saved["chapter"])
-                chunk_usage = [UsageRecord.model_validate(item) for item in saved.get("usage", [])]
+            cached = _read_checkpoint(checkpoint, fingerprint)
+            if cached:
+                converted_part, chunk_usage = cached
                 cached_report = QualityChecker(minimum_density=BLOCK_MINIMUM_DENSITY_PER_500, allow_discrete_rounding=True).check(chunk, converted_part, protected_terms=protected_terms, lookup=known_terms)
                 if cached_report.passed:
                     converted_parts.extend(converted_part.paragraphs)
                     usage.extend(chunk_usage)
                     known_terms.update(collect_annotations(converted_part))
                     continue
-            prefix = None if len(chunks) == 1 else f"chapter_{chapter.chapter_id:04d}_chunk_{chunk_index:02d}"
+            prefix = None if len(chunks) == 1 else (
+                f"chapter_{chapter.chapter_id:04d}_chunk_{chunk_index:02d}_{fingerprint[:24]}"
+            )
             if prefix:
                 recovered = _recover_chunk_from_raw(output, prefix, chunk, protected_terms, checker=QualityChecker(minimum_density=BLOCK_MINIMUM_DENSITY_PER_500, allow_discrete_rounding=True), catalog=catalog, known_terms=known_terms)
                 if recovered:
@@ -579,15 +619,15 @@ def process_single_chapter(chapter: Chapter, catalog: list[VocabularyItem], prov
                     usage.extend(chunk_usage)
                     known_terms.update(collect_annotations(converted_part))
                     temporary = checkpoint.with_suffix(checkpoint.suffix + ".tmp")
-                    temporary.write_text(json.dumps({"chapter": converted_part.model_dump(mode="json"), "usage": [item.model_dump(mode="json") for item in chunk_usage]}, ensure_ascii=False, indent=2), encoding="utf-8")
+                    temporary.write_text(json.dumps({"fingerprint": fingerprint, "chapter": converted_part.model_dump(mode="json"), "usage": [item.model_dump(mode="json") for item in chunk_usage]}, ensure_ascii=False, indent=2), encoding="utf-8")
                     temporary.replace(checkpoint)
                     continue
             converted_part, _chunk_report, chunk_usage = convert_chunk_with_fallback(
                 chunk,
                 provider,
                 output,
-                block_candidates(plan, chunk_index - 1)[0],
-                block_candidates(plan, chunk_index - 1)[1],
+                targets,
+                reviews,
                 protected_terms=protected_terms,
                 raw_name_prefix=prefix,
                 catalog=catalog,
@@ -597,7 +637,7 @@ def process_single_chapter(chapter: Chapter, catalog: list[VocabularyItem], prov
             usage.extend(chunk_usage)
             known_terms.update(collect_annotations(converted_part))
             temporary = checkpoint.with_suffix(checkpoint.suffix + ".tmp")
-            temporary.write_text(json.dumps({"chapter": converted_part.model_dump(mode="json"), "usage": [item.model_dump(mode="json") for item in chunk_usage]}, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary.write_text(json.dumps({"fingerprint": fingerprint, "chapter": converted_part.model_dump(mode="json"), "usage": [item.model_dump(mode="json") for item in chunk_usage]}, ensure_ascii=False, indent=2), encoding="utf-8")
             temporary.replace(checkpoint)
         converted = ConvertedChapter(chapter_id=chapter.chapter_id, chapter_title=chapter.chapter_title, paragraphs=converted_parts)
         converted = trim_chapter_density(chapter, converted, lookup=known_terms)
@@ -637,4 +677,6 @@ def process_single_chapter(chapter: Chapter, catalog: list[VocabularyItem], prov
         progress.fail(chapter.chapter_id, getattr(exc, "error_type", type(exc).__name__))
         raise
     finally:
+        if glossary:
+            glossary.connection.close()
         progress.close()

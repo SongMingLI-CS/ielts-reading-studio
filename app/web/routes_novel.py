@@ -5,6 +5,7 @@ import re
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Any
+from uuid import uuid4
 
 import yaml
 from fastapi import (
@@ -26,7 +27,7 @@ from ielts_novel.processors.chapter_parser import (
 from starlette.requests import Request
 
 from app.pipeline.novel_runner import failure_hint, failure_label
-from app.pipeline.queue import NOVEL_KIND
+from app.pipeline.queue import ACTIVE_STATUSES, NOVEL_KIND, QueueLimitError
 from app.pipeline.service import ReadingStudioService
 from app.security.uploads import check_magic, validate_extension
 
@@ -215,7 +216,7 @@ def _page_context(
         "book_id": selected["id"] if selected else "",
         "source": selected,
         "report": _read_json(paths["report"]) if paths else None,
-        "run": _read_json(paths["run"]) if paths else None,
+        "run": _novel_state(service, paths) if paths else None,
         "progress": _progress_summary(output / "state.sqlite3" if output else None),
         "catalog_size": _catalog_size(),
         "api_ready": service.config.deepseek_api_key is not None,
@@ -357,7 +358,7 @@ def estimate_novel(
         sum(len(paragraph.text) for paragraph in result.chapters[index - 1].paragraphs)
         for index in range(start, end + 1)
     ]
-    estimate = estimate_dry_run(counts, concurrency=6)
+    estimate = estimate_dry_run(counts, concurrency=min(3, service.config.concurrency))
     return TEMPLATES.TemplateResponse(
         request,
         "novel/index.html",
@@ -369,6 +370,27 @@ def estimate_novel(
             selected_end=end,
         ),
     )
+
+
+def _novel_state(service: ReadingStudioService, paths: dict[str, Path]) -> dict | None:
+    path = paths["run"]
+    job = service.queue.latest_for_output(NOVEL_KIND, str(path))
+    state = _read_json(path)
+    if not isinstance(state, dict):
+        state = None
+    if job is None:
+        if state and state.get("status") in ACTIVE_STATUSES:
+            return {"status": "interrupted", "description": "旧运行记录没有对应任务，请核对章节进度"}
+        return state
+    # A run file is diagnostic detail only. It cannot reserve the book or replace
+    # a newer job that is not yet visible on disk.
+    result = {"status": job.status, "description": job.payload.get("description", "情境小说生成"),
+              "run_id": job.id}
+    if job.status in ACTIVE_STATUSES or job.status == "cancelled":
+        return result
+    if state and state.get("run_id") == job.id and state.get("status") == job.status:
+        return {**state, **result}
+    return result
 
 
 def _write_runtime_config(
@@ -406,8 +428,8 @@ def _require_generation_ready(
     source = _read_json(paths["source"])
     if not source or not source.get("confident"):
         raise HTTPException(status_code=409, detail="请先导入并成功识别小说章节")
-    run = _read_json(paths["run"], {})
-    if run.get("status") in {"queued", "running"}:
+    job = service.queue.latest_for_output(NOVEL_KIND, str(paths["run"]))
+    if job and job.status in ACTIVE_STATUSES:
         raise HTTPException(status_code=409, detail="已有生成任务正在排队或运行")
     return source
 
@@ -419,22 +441,37 @@ def _queue_novel_batch(
     arguments: list[str],
     description: str,
     idempotency_key: str,
+    batch: bool,
 ) -> None:
     """Hand the component CLI run to the durable worker instead of a request task."""
 
     from app.pipeline.novel_runner import ensure_system_corpus
 
-    service.queue.enqueue(
-        corpus_id=ensure_system_corpus(service),
-        kind=NOVEL_KIND,
-        payload={
-            "arguments": arguments,
-            "config_path": str(paths["config"]),
-            "status_path": str(paths["run"]),
-            "description": description,
-        },
-        idempotency_key=idempotency_key,
-    )
+    run_id = str(uuid4())
+    config = paths["config"].with_name(f"runtime-{run_id}.yaml")
+    # Prepare an immutable, job-specific file before publishing its pointer.
+    # No queued marker is staged. A rejected submission retains the previous run.
+    try:
+        _write_runtime_config(service, {**paths, "config": config},
+                              batch_confirmed=batch, max_chapters=20 if batch else 1)
+        job = service.queue.enqueue(
+            corpus_id=ensure_system_corpus(service), kind=NOVEL_KIND, job_id=run_id,
+            payload={
+                "run_id": run_id, "arguments": arguments, "config_path": str(config),
+                "status_path": str(paths["run"]), "description": description,
+            },
+            idempotency_key=idempotency_key, active_limit=service.config.max_active_jobs,
+            exclusive_output=True,
+        )
+    except QueueLimitError as exc:
+        config.unlink(missing_ok=True)
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except Exception:
+        if service.queue.get(run_id) is None:
+            config.unlink(missing_ok=True)
+        raise
+    if job.id != run_id:
+        config.unlink(missing_ok=True)
 
 
 @router.post("/generate-sample")
@@ -450,12 +487,11 @@ def generate_sample(
     _require_generation_ready(service, paths)
     if chapter > int(selected.get("chapters") or 0):
         raise HTTPException(status_code=422, detail="章节编号超出范围")
-    _write_runtime_config(service, paths, batch_confirmed=False, max_chapters=1)
     description = f"《{selected['name']}》第 {chapter} 章样章"
-    _write_json(paths["run"], {"status": "queued", "description": description})
     _queue_novel_batch(
         service,
         paths,
+        batch=False,
         arguments=["--chapter", str(chapter)],
         description=description,
         idempotency_key=f"novel-sample:{selected['id']}:{chapter}",
@@ -479,12 +515,11 @@ def generate_batch(
         raise HTTPException(status_code=422, detail="章节范围无效")
     if end - start + 1 > 20:
         raise HTTPException(status_code=422, detail="网页单次最多生成 20 章")
-    _write_runtime_config(service, paths, batch_confirmed=True, max_chapters=20)
     description = f"《{selected['name']}》第 {start}–{end} 章批量任务"
-    _write_json(paths["run"], {"status": "queued", "description": description})
     _queue_novel_batch(
         service,
         paths,
+        batch=True,
         arguments=["--start", str(start), "--end", str(end)],
         description=description,
         idempotency_key=f"novel-batch:{selected['id']}:{start}-{end}",
@@ -505,13 +540,12 @@ def recover_batch(
         raise HTTPException(status_code=422, detail="请输入：确认继续生成")
     selected, paths = _require_book(service, book)
     _require_generation_ready(service, paths)
-    _write_runtime_config(service, paths, batch_confirmed=True, max_chapters=20)
     label = "断点继续" if action == "resume" else "失败章节重试"
     description = f"《{selected['name']}》{label}"
-    _write_json(paths["run"], {"status": "queued", "description": description})
     _queue_novel_batch(
         service,
         paths,
+        batch=True,
         arguments=[f"--{action}"],
         description=description,
         idempotency_key=f"novel-recover:{selected['id']}:{action}",

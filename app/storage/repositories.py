@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -28,6 +29,8 @@ from .database import (
     generation_units,
     jobs,
     practice_attempts,
+    practice_versions,
+    review_decisions,
     review_samples,
     source_chapters,
     stage_attempts,
@@ -36,17 +39,31 @@ from .database import (
     vocabulary_reviews,
     writing_evaluations,
 )
+from .lease import checked_write
 
 RUNNING_RECOVERY_STATUSES: dict[UnitStatus, UnitStatus] = {
     UnitStatus.AUTHOR_GENERATING: UnitStatus.INDEXED,
     UnitStatus.PASSAGE_REVIEWING: UnitStatus.AUTHOR_REVISION_REQUIRED,
     UnitStatus.EXAMINER_GENERATING: UnitStatus.AUTHOR_REVISION_REQUIRED,
-    UnitStatus.VALIDATING: UnitStatus.EXAMINER_REVISION_REQUIRED,
+    UnitStatus.VALIDATING: UnitStatus.AUTHOR_REVISION_REQUIRED,
 }
 
 
 def _payload(model: Any) -> str:
     return json.dumps(_json_value(model), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def package_digest(package: BaseModel) -> str:
+    return hashlib.sha256(_payload(package).encode("utf-8")).hexdigest()
+
+
+def _remember_package(connection, package: BaseModel) -> str:
+    encoded = _payload(package)
+    version = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    connection.execute(sqlite_insert(practice_versions).values(
+        digest=version, unit_id=package.unit.id, package=encoded,
+    ).on_conflict_do_nothing(index_elements=[practice_versions.c.digest]))
+    return version
 
 
 def _json_value(value: Any) -> Any:
@@ -94,6 +111,31 @@ def _practice_attempt(row: RowMapping) -> dict[str, Any]:
     }
 
 
+class PackageUnavailable(ValueError):
+    """A reviewed package was rejected or replaced."""
+
+
+def review_blocks(sample, version: str | None = None) -> bool:
+    if not sample:
+        return False
+    if sample["status"] == "failed":
+        return True
+    prior = json.loads(sample["payload"] or "{}").get("package_version")
+    return bool(version and prior and version != prior)
+
+
+def _check_review(connection, unit_id: str, version: str | None) -> None:
+    row = connection.execute(select(review_samples).where(
+        review_samples.c.unit_id == unit_id
+    )).mappings().first()
+    if review_blocks(row, version):
+        raise PackageUnavailable("题包需返工或已更新，请复核后继续")
+
+
+class CapacityExceeded(RuntimeError):
+    pass
+
+
 class Repository:
     """Transactional access to resumable corpus and generation state."""
 
@@ -103,7 +145,7 @@ class Repository:
     def add_writing_evaluation(self, record: WritingEvaluationRecord) -> None:
         """Persist one complete writing request/result audit record atomically."""
         response = record.response
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(
                 insert(writing_evaluations).values(
                     id=response.id,
@@ -149,7 +191,7 @@ class Repository:
                 "payload": _payload(corpus),
             },
         )
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(statement)
 
     def get_corpus(self, corpus_id: str) -> Corpus | None:
@@ -167,7 +209,7 @@ class Repository:
             return [_model(row, Corpus) for row in rows]
 
     def add_source_chapter(self, corpus_id: str, chapter: SourceChapter) -> None:
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(
                 insert(source_chapters).values(
                     id=chapter.id,
@@ -218,14 +260,14 @@ class Repository:
             index_elements=[vocabulary_marks.c.word],
             set_={"status": status, "updated_at": func.now()},
         )
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(statement)
 
     def clear_vocabulary_mark(self, word: str) -> None:
         key = word.strip().casefold()
         if not key:
             return
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(
                 delete(vocabulary_marks).where(vocabulary_marks.c.word == key)
             )
@@ -239,7 +281,7 @@ class Repository:
         if not rows:
             return 0
         written = 0
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             for row in rows:
                 statement = sqlite_insert(review_samples).values(
                     unit_id=row["unit_id"],
@@ -274,20 +316,123 @@ class Repository:
         return dict(row) if row else None
 
     def decide_review_sample(
-        self, unit_id: str, *, status: str, decision: str, note: str = ""
+        self, unit_id: str, *, status: str, decision: str, note: str = "", package
     ) -> bool:
-        with self.database.engine.begin() as connection:
-            result = connection.execute(
+        with checked_write(self.database) as connection:
+            version = _remember_package(connection, package)
+            row = connection.execute(
+                select(review_samples).where(review_samples.c.unit_id == unit_id)
+            ).mappings().first()
+            if row is None:
+                raise KeyError("Review sample no longer exists")
+            payload = json.loads(row["payload"] or "{}")
+            if payload.get("active_revision") and payload["active_revision"] != version:
+                raise PackageUnavailable("修订稿已变化，请刷新后复核")
+            payload.update(note=note, package_version=version)
+            connection.execute(insert(review_decisions).values(
+                unit_id=unit_id, version=version, decision=decision, note=note,
+            ))
+            connection.execute(
                 update(review_samples)
                 .where(review_samples.c.unit_id == unit_id)
-                .values(
-                    status=status,
-                    decision=decision,
-                    payload=json.dumps({"note": note}, ensure_ascii=False),
-                    updated_at=func.now(),
-                )
+                .values(status=status, decision=decision, payload=_payload(payload), updated_at=func.now())
             )
-        return bool(result.rowcount)
+        return True
+
+    def rejected_units(self) -> list[GenerationUnit]:
+        with self.database.engine.connect() as connection:
+            rows = connection.execute(select(generation_units.c.payload).where(
+                generation_units.c.status == UnitStatus.NEEDS_REVIEW.value,
+            ).order_by(generation_units.c.corpus_id, generation_units.c.ordinal))
+            return [GenerationUnit.model_validate_json(row.payload) for row in rows]
+
+    def revision_material(self, unit_id: str) -> dict[str, Any]:
+        """Recover only validated stage objects. Never expose provider response logs."""
+        with self.database.engine.connect() as connection:
+            rows = connection.execute(select(
+                stage_attempts.c.stage, stage_attempts.c.payload
+            ).where(
+                stage_attempts.c.unit_id == unit_id,
+                stage_attempts.c.status == "completed",
+            ).order_by(stage_attempts.c.created_at, stage_attempts.c.attempt, stage_attempts.c.stage))
+            fields: dict[str, Any] = {"source_brief": {}, "passage": {}, "question_groups": []}
+            for stage, raw in rows:
+                if stage == "author_brief":
+                    fields["source_brief"] = json.loads(raw)
+                elif stage.startswith("author_passage"):
+                    fields["passage"] = json.loads(raw)
+                elif stage.startswith("examiner_assessment"):
+                    fields["question_groups"] = json.loads(raw).get("question_groups", [])
+        return fields
+
+    def revised_versions(self) -> dict[str, str]:
+        with self.database.engine.connect() as connection:
+            rows = connection.execute(select(
+                review_samples.c.unit_id, func.json_extract(review_samples.c.payload, "$.active_revision")
+            ).where(func.json_valid(review_samples.c.payload) == 1))
+            return {uid: version for uid, version in rows if version}
+
+    def save_revision(self, unit: GenerationUnit, previous, candidate, note: str) -> str:
+        """Atomically switch to an immutable, still quarantined manual edition."""
+        with checked_write(self.database) as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            current = connection.execute(select(generation_units).where(
+                generation_units.c.id == unit.id,
+            )).mappings().one_or_none()
+            if not current or GenerationUnit.model_validate_json(current["payload"]) != unit:
+                raise PackageUnavailable("单元状态已改变")
+            row = connection.execute(select(review_samples).where(
+                review_samples.c.unit_id == unit.id,
+            )).mappings().first()
+            payload = json.loads(row["payload"]) if row else {}
+            if unit.status == UnitStatus.COMPLETED:
+                if not row or row["status"] != "failed" or previous is None:
+                    raise PackageUnavailable("请先标记为需返工")
+                original = _remember_package(connection, previous)
+                if payload.get("active_revision", original) != original:
+                    raise PackageUnavailable("前一版已变化")
+                # Preserve the best available pre-edit edition for legacy attempts
+                # without asserting that it was their original grading key.
+                connection.execute(update(practice_attempts).where(
+                    practice_attempts.c.unit_id == unit.id,
+                    func.json_extract(practice_attempts.c.payload, "$.package_version").is_(None),
+                ).values(payload=func.json_set(
+                    practice_attempts.c.payload, "$.package_version", original, "$.legacy_snapshot", 1
+                )))
+            elif unit.status == UnitStatus.NEEDS_REVIEW:
+                connection.execute(update(generation_units).where(
+                    generation_units.c.id == unit.id,
+                ).values(status=UnitStatus.COMPLETED.value, payload=_payload(candidate.unit), updated_at=func.now()))
+            else:
+                raise PackageUnavailable("当前单元不能修订")
+            version = _remember_package(connection, candidate)
+            payload.update(note=note, active_revision=version, package_version=version, reason="manual revision")
+            details = {"status": "failed", "decision": "revise", "payload": _payload(payload)}
+            statement = sqlite_insert(review_samples).values(
+                unit_id=unit.id, job_id=current["job_id"], **details
+            )
+            connection.execute(statement.on_conflict_do_update(
+                index_elements=[review_samples.c.unit_id], set_={**details, "updated_at": func.now()}
+            ))
+            connection.execute(insert(review_decisions).values(
+                unit_id=unit.id, version=version, decision="revise", note=note,
+            ))
+        return version
+
+    def review_history(self, unit_id: str) -> list[dict[str, Any]]:
+        with self.database.engine.connect() as connection:
+            return [dict(row) for row in connection.execute(select(review_decisions).where(
+                review_decisions.c.unit_id == unit_id
+            ).order_by(review_decisions.c.id)).mappings()]
+
+    def practice_snapshot(self, unit_id: str, version: str) -> str:
+        with self.database.engine.connect() as connection:
+            encoded = connection.scalar(select(practice_versions.c.package).where(
+                practice_versions.c.digest == version, practice_versions.c.unit_id == unit_id
+            ))
+        if not encoded or hashlib.sha256(encoded.encode("utf-8")).hexdigest() != version:
+            raise PackageUnavailable("原题包快照缺失或损坏，请从已验证的备份恢复")
+        return encoded
 
     # ---------- 词汇复习（SRS） ----------
 
@@ -303,6 +448,30 @@ class Repository:
                 select(vocabulary_reviews).where(vocabulary_reviews.c.word == key)
             ).mappings().first()
         return dict(row) if row else None
+
+    def change_vocabulary_review(self, word: str, change) -> dict | None:
+        """Apply one scheduling decision to the latest row under SQLite's write lock."""
+        key = word.strip().casefold()
+        if not key:
+            raise ValueError("Missing review word")
+        with self.database.engine.begin() as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            match = vocabulary_reviews.c.word == key
+            row = connection.execute(select(vocabulary_reviews).where(match)).mappings().first()
+            state = dict(row) if row else None
+            result = change(state)
+            if result is state:
+                return result
+            if result is None:
+                connection.execute(delete(vocabulary_reviews).where(match))
+            else:
+                fields = {name: result[name] for name in ("box", "due_at", "seen", "lapses")}
+                statement = sqlite_insert(vocabulary_reviews).values(word=key, **fields, payload="{}")
+                connection.execute(statement.on_conflict_do_update(
+                    index_elements=[vocabulary_reviews.c.word],
+                    set_={**fields, "updated_at": func.now()},
+                ))
+            return result
 
     def upsert_vocabulary_review(
         self,
@@ -329,19 +498,30 @@ class Repository:
                 "updated_at": func.now(),
             },
         )
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(statement)
 
     def clear_vocabulary_review(self, word: str) -> None:
         key = word.strip().casefold()
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(
                 delete(vocabulary_reviews).where(vocabulary_reviews.c.word == key)
             )
 
     def delete_corpus(self, corpus_id: str) -> dict[str, int]:
         """Remove a corpus and every row derived from it, in foreign-key order."""
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            active = connection.scalar(select(jobs.c.id).where(
+                jobs.c.corpus_id == corpus_id,
+                jobs.c.status.in_(("queued", "running", "paused", "blocked")),
+            ).limit(1))
+            running = connection.scalar(select(generation_units.c.id).where(
+                generation_units.c.corpus_id == corpus_id,
+                generation_units.c.status.in_([status.value for status in RUNNING_RECOVERY_STATUSES]),
+            ).limit(1))
+            if active or running:
+                raise PermissionError("任务进行中，请完成或取消后再删除")
             unit_ids = list(
                 connection.execute(
                     select(generation_units.c.id).where(
@@ -350,7 +530,10 @@ class Repository:
                 ).scalars()
             )
             counts: dict[str, int] = {"units": len(unit_ids)}
-            for table in (practice_attempts, usage_records, stage_attempts, review_samples):
+            for table in (
+                practice_attempts, practice_versions, review_decisions,
+                usage_records, stage_attempts, review_samples,
+            ):
                 if unit_ids:
                     counts[table.name] = connection.execute(
                         delete(table).where(table.c.unit_id.in_(unit_ids))
@@ -398,7 +581,7 @@ class Repository:
             ]
 
     def add_unit(self, unit: GenerationUnit, *, job_id: str | None = None, ordinal: int | None = None) -> None:
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(
                 insert(generation_units).values(
                     id=unit.id,
@@ -425,7 +608,7 @@ class Repository:
             }
             for unit in units
         ]
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(insert(generation_units), rows)
 
     def add_source_chapters(self, corpus_id: str, chapters: Sequence[SourceChapter]) -> None:
@@ -441,7 +624,7 @@ class Repository:
             }
             for chapter in chapters
         ]
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(insert(source_chapters), rows)
 
     def replace_corpus_index(
@@ -471,7 +654,7 @@ class Repository:
             }
             for unit in units
         ]
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(delete(generation_units).where(generation_units.c.corpus_id == corpus.id))
             connection.execute(delete(source_chapters).where(source_chapters.c.corpus_id == corpus.id))
             connection.execute(
@@ -498,6 +681,12 @@ class Repository:
                 .order_by(generation_units.c.ordinal)
             ).mappings()
             return [_model(row, GenerationUnit) for row in rows]
+
+    def completed_ids(self) -> list[str]:
+        with self.database.engine.connect() as connection:
+            return list(connection.scalars(select(generation_units.c.id).where(
+                generation_units.c.status == UnitStatus.COMPLETED.value
+            ).order_by(generation_units.c.id)))
 
     def list_job_units(self, job_id: str) -> list[GenerationUnit]:
         with self.database.engine.connect() as connection:
@@ -540,7 +729,7 @@ class Repository:
     def assign_units_to_job(self, unit_ids: Sequence[str], job_id: str) -> int:
         if not unit_ids:
             return 0
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             result = connection.execute(
                 update(generation_units)
                 .where(generation_units.c.id.in_(unit_ids))
@@ -555,7 +744,7 @@ class Repository:
 
     def update_indexed_unit(self, unit: GenerationUnit) -> bool:
         """Replace immutable generation settings only before a unit has started."""
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             result = connection.execute(
                 update(generation_units)
                 .where(
@@ -568,7 +757,7 @@ class Repository:
 
     def transition(self, unit_id: str, expected: UnitStatus, target: UnitStatus) -> bool:
         """Atomically move a unit only when it is still in ``expected`` status."""
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             result = connection.execute(
                 update(generation_units)
                 .where(
@@ -583,33 +772,37 @@ class Repository:
             )
             return result.rowcount == 1
 
-    def recover_interrupted_units(self) -> list[str]:
-        """Return in-flight units to the last safe, resumable state."""
-        recovered: list[str] = []
-        with self.database.engine.begin() as connection:
-            for interrupted, resumable in RUNNING_RECOVERY_STATUSES.items():
-                rows = connection.execute(
-                    select(generation_units.c.id, generation_units.c.payload)
-                    .where(generation_units.c.status == interrupted.value)
-                    .order_by(generation_units.c.id)
-                ).mappings()
-                for row in rows:
-                    unit = GenerationUnit.model_validate_json(row["payload"])
-                    updated = unit.model_copy(update={"status": resumable})
-                    result = connection.execute(
-                        update(generation_units)
-                        .where(
-                            generation_units.c.id == row["id"],
-                            generation_units.c.status == interrupted.value,
-                        )
-                        .values(status=resumable.value, payload=_payload(updated), updated_at=func.now())
-                    )
-                    if result.rowcount == 1:
-                        recovered.append(row["id"])
+    @staticmethod
+    def rewind(connection, job_id: str | None) -> list[str]:
+        """Rewind exactly one owner, or only unassigned manual work."""
+        recovered = []
+        for interrupted, resumable in RUNNING_RECOVERY_STATUSES.items():
+            query = (
+                update(generation_units)
+                .where(generation_units.c.job_id == job_id, generation_units.c.status == interrupted.value)
+                .values(
+                    status=resumable.value,
+                    payload=func.json_set(generation_units.c.payload, "$.status", resumable.value),
+                    updated_at=func.now(),
+                )
+                .returning(generation_units.c.id)
+            )
+            recovered.extend(connection.execute(query).scalars())
         return sorted(recovered)
 
+    def recover_interrupted_units(self, job_id: str | None = None) -> list[str]:
+        with checked_write(self.database) as connection:
+            if job_id is not None:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                active = connection.execute(select(jobs.c.id).where(
+                    jobs.c.id == job_id, jobs.c.worker_id.is_not(None)
+                )).first()
+                if active:
+                    raise ValueError("Cannot recover a leased job")
+            return self.rewind(connection, job_id)
+
     def add_usage_record(self, unit_id: str, usage: UsageRecord, *, job_id: str | None = None) -> None:
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(
                 insert(usage_records).values(
                     unit_id=unit_id,
@@ -657,14 +850,14 @@ class Repository:
                 "updated_at": func.now(),
             },
         )
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(statement)
 
-    def mutate_practice_attempt(self, attempt_id: str, unit_id: str, change):
+    def mutate_practice_attempt(self, attempt_id: str, unit_id: str, change, *, package):
         """Serialize attempt transitions, including deadline and revision checks.
 
         SQLite's write reservation is acquired before reading; competing workers
-        cannot both accept the same revision. No schema migration is needed.
+        cannot both accept the same revision. Snapshot and attempt commit together.
         """
         with self.database.engine.connect() as connection:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -673,7 +866,15 @@ class Repository:
                     practice_attempts.c.id == attempt_id
                 )).mappings().one_or_none()
                 current = _practice_attempt(row) if row is not None else None
+                version = (current or {}).get("payload", {}).get("package_version")
+                if version and version != package_digest(package):
+                    raise PackageUnavailable("作答对应的题包已变更，请重新加载")
                 values = change(current)
+                if values is not None and not version:
+                    version = _remember_package(connection, package)
+                    if current is None:
+                        _check_review(connection, unit_id, version)
+                    values["payload"]["package_version"] = version
                 if values is not None:
                     if current is None:
                         values["payload"] = _payload(values["payload"])
@@ -718,12 +919,61 @@ class Repository:
         *,
         kind: str = "reading_generation",
         idempotency_key: str | None = None,
+        bind_units: Sequence[str] | None = None,
+        configured: Sequence[GenerationUnit] = (),
+        active_limit: int | None = None,
+        approved_sample: tuple[str, str] | None = None,
     ) -> None:
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
+            terminal = ("completed", "completed_with_errors", "failed", "cancelled")
+            if idempotency_key:
+                connection.execute(update(jobs).where(
+                    jobs.c.idempotency_key == idempotency_key, jobs.c.status.in_(terminal)
+                ).values(idempotency_key=None))
             connection.execute(insert(jobs).values(
                 id=job_id, corpus_id=corpus_id, status=status, payload=_payload(payload or {}),
                 kind=kind, idempotency_key=idempotency_key,
             ))
+            if approved_sample:
+                _check_review(connection, *approved_sample)
+            if active_limit is not None:
+                active = connection.scalar(
+                    select(func.count()).select_from(jobs).where(jobs.c.status.in_(("running", "queued")))
+                )
+                if active > active_limit:
+                    raise CapacityExceeded("当前任务队列已满，请稍后重试")
+            if bind_units is None:
+                return
+            if not bind_units or list(bind_units) != (payload or {}).get("unit_ids"):
+                raise ValueError("作业必须包含与清单一致的有效单元")
+            released = select(jobs.c.id).where(jobs.c.status.in_(terminal))
+            bound = connection.execute(
+                update(generation_units)
+                .where(
+                    generation_units.c.id.in_(bind_units), generation_units.c.corpus_id == corpus_id,
+                    generation_units.c.status.not_in(("completed", "cancelled", "needs_review")),
+                    generation_units.c.job_id.is_(None) | generation_units.c.job_id.in_(released),
+                )
+                .values(job_id=job_id, updated_at=func.now())
+            )
+            if bound.rowcount != len(bind_units):
+                raise ValueError("部分单元已被其他任务占用、已结束或不存在，请刷新后重试")
+            for unit in configured:
+                # Configuration is frozen once the unit leaves indexed.
+                current = connection.scalar(select(generation_units.c.payload).where(
+                    generation_units.c.id == unit.id, generation_units.c.job_id == job_id,
+                    generation_units.c.status == unit.status.value,
+                ))
+                if not current:
+                    raise ValueError("单元在排队期间已改变，请刷新后重试")
+                original = GenerationUnit.model_validate_json(current)
+                if original == unit:
+                    continue
+                if original.status != UnitStatus.INDEXED or original.source_text_hash != unit.source_text_hash:
+                    raise ValueError("已开始的单元不可改写，请刷新后重试")
+                connection.execute(update(generation_units).where(
+                    generation_units.c.id == unit.id
+                ).values(payload=_payload(unit)))
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self.database.engine.connect() as connection:
@@ -732,23 +982,35 @@ class Repository:
             return None
         return {"id": row["id"], "corpus_id": row["corpus_id"], "status": row["status"], "payload": json.loads(row["payload"])}
 
-    def update_job(self, job_id: str, *, status: str | None = None, payload: dict[str, Any] | None = None) -> bool:
+    def update_job(
+        self, job_id: str, *, status: str | None = None,
+        payload: dict[str, Any] | None = None, expected: str | None = None,
+    ) -> bool:
         values: dict[str, Any] = {"updated_at": func.now()}
         if status is not None:
             values["status"] = status
         if payload is not None:
             values["payload"] = _payload(payload)
-        with self.database.engine.begin() as connection:
-            result = connection.execute(update(jobs).where(jobs.c.id == job_id).values(**values))
+        with checked_write(self.database) as connection:
+            query = update(jobs).where(jobs.c.id == job_id)
+            if expected:
+                query = query.where(jobs.c.status == expected)
+            result = connection.execute(query.values(**values))
         return result.rowcount == 1
 
     def record_corpus_approval(
         self, approval_id: str, corpus_id: str, status: str, payload: dict[str, Any] | None = None,
     ) -> None:
-        with self.database.engine.begin() as connection:
-            connection.execute(insert(corpus_approvals).values(
+        with checked_write(self.database) as connection:
+            statement = sqlite_insert(corpus_approvals).values(
                 id=approval_id, corpus_id=corpus_id, status=status, payload=_payload(payload or {}),
+            )
+            connection.execute(statement.on_conflict_do_update(
+                index_elements=[corpus_approvals.c.id],
+                set_={"status": status, "payload": statement.excluded.payload, "updated_at": func.now()},
             ))
+            if payload and payload.get("package_version"):
+                _check_review(connection, payload["unit_id"], payload["package_version"])
 
     def get_corpus_approval(self, approval_id: str) -> dict[str, Any] | None:
         with self.database.engine.connect() as connection:
@@ -762,7 +1024,7 @@ class Repository:
             row = connection.execute(
                 select(corpus_approvals)
                 .where(corpus_approvals.c.corpus_id == corpus_id)
-                .order_by(corpus_approvals.c.created_at.desc())
+                .order_by(corpus_approvals.c.updated_at.desc(), corpus_approvals.c.id.desc())
                 .limit(1)
             ).mappings().one_or_none()
         if row is None:
@@ -786,7 +1048,7 @@ class Repository:
     ) -> None:
         if attempt < 1:
             raise ValueError("attempt must be at least 1")
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             connection.execute(insert(stage_attempts).values(
                 id=f"{unit_id}:{stage}:{attempt}", unit_id=unit_id, job_id=job_id,
                 stage=stage, attempt=attempt, status="running", cache_key=cache_key,
@@ -849,7 +1111,7 @@ class Repository:
             values["artifact_path"] = artifact_path
         if error is not None:
             values["error"] = error
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             result = connection.execute(
                 update(stage_attempts)
                 .where(
@@ -881,7 +1143,7 @@ class Repository:
     ) -> bool:
         """Commit completion metadata after the caller has atomically saved its artifact."""
         try:
-            with self.database.engine.begin() as connection:
+            with checked_write(self.database) as connection:
                 result = connection.execute(
                     update(stage_attempts)
                     .where(
@@ -909,7 +1171,7 @@ class Repository:
         payload: dict[str, Any] | BaseModel,
     ) -> bool:
         """Finish a losing cache race without duplicating the unique cache key."""
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             result = connection.execute(
                 update(stage_attempts)
                 .where(
@@ -938,7 +1200,7 @@ class Repository:
         error: str,
         payload: dict[str, Any] | BaseModel | None = None,
     ) -> bool:
-        with self.database.engine.begin() as connection:
+        with checked_write(self.database) as connection:
             result = connection.execute(
                 update(stage_attempts)
                 .where(

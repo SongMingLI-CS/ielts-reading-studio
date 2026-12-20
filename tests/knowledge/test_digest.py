@@ -230,3 +230,23 @@ def test_paginate_clamps_page_and_reports_range():
     assert last["range_label"] == "5–5"
 
     assert paginate([], 1, 48)["range_label"] == "0"
+
+
+def test_active_book_keeps_its_own_terms_and_titles(novel_config):
+    config = novel_config
+    index = config.input_dir / "context-novel" / "books.json"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    book = "0123456789ab"
+    index.write_text(json.dumps({"active": book, "books": {book: {}}}), encoding="utf8")
+    assert not load_novel_terms(config)["available"]  # no fallback to a different book
+    output = config.output_dir / "context-novel" / "books" / book
+    output.mkdir(parents=True)
+    (output / "glossary.json").write_text(json.dumps(GLOSSARY[:1]), encoding="utf8")
+    (output / "index_entries.json").write_text('[[3, "Water"]]', encoding="utf8")
+    terms = load_novel_terms(config)
+    assert terms["raw_count"] == 1
+    assert terms["chapter_titles"] == {3: "Water"}
+    (output / "index_entries.json").write_text('[[3, "Clean water"]]', encoding="utf8")
+    assert load_novel_terms(config)["chapter_titles"] == {3: "Clean water"}
+    index.write_text(json.dumps({"active": "invalid", "books": {}}), encoding="utf8")
+    assert not load_novel_terms(config)["available"]

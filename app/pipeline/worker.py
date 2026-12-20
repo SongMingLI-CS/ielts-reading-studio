@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.pipeline.queue import (
+    BLOCKED,
     COMPLETED,
     FAILED,
     NOVEL_KIND,
@@ -28,6 +29,7 @@ from app.pipeline.queue import (
     QueueJob,
     new_worker_id,
 )
+from app.storage.lease import owned_by
 
 LOGGER = logging.getLogger("app.worker")
 
@@ -71,6 +73,7 @@ class Heartbeat:
         self.queue = queue
         self.job_id = job_id
         self.worker_id = worker_id
+        self.attempt: int | None = None
         self.interval = interval if interval is not None else max(10.0, queue.lease_seconds / 4)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -79,7 +82,7 @@ class Heartbeat:
     def _beat(self) -> None:
         while not self._stop.wait(self.interval):
             try:
-                if not self.queue.heartbeat(self.job_id, self.worker_id):
+                if not self.queue.heartbeat(self.job_id, self.worker_id, attempt=self.attempt):
                     # The lease is gone: someone else may have taken over, so stop
                     # pretending this worker still owns the job.
                     self.lost = True
@@ -166,6 +169,7 @@ class JobWorker:
             return self.queue.get(job.id)
 
         heartbeat = Heartbeat(self.queue, job.id, self.worker_id)
+        heartbeat.attempt = job.attempts
         self.active_job_id = job.id
         error_code: str | None = None
         LOGGER.info(
@@ -173,7 +177,8 @@ class JobWorker:
         )
         heartbeat.start()
         try:
-            handler(JobContext(job=job, queue=self.queue, service=self.service, heartbeat=heartbeat))
+            with owned_by(self.queue.database, job):
+                handler(JobContext(job=job, queue=self.queue, service=self.service, heartbeat=heartbeat))
         except Exception as exc:
             error_code = f"handler_failed:{type(exc).__name__}"
             LOGGER.exception("作业失败 job_id=%s error_code=%s", job.id, error_code)
@@ -181,10 +186,10 @@ class JobWorker:
             heartbeat.stop()
             self.active_job_id = None
 
-        self._finish(job.id, error_code=error_code, lease_lost=heartbeat.lost)
+        self._finish(job.id, attempt=job.attempts, error_code=error_code, lease_lost=heartbeat.lost)
         return self.queue.get(job.id)
 
-    def _finish(self, job_id: str, *, error_code: str | None, lease_lost: bool) -> None:
+    def _finish(self, job_id: str, *, attempt: int, error_code: str | None, lease_lost: bool) -> None:
         """Drop the lease without overwriting a decision the runner already made."""
 
         current = self.queue.get(job_id)
@@ -195,11 +200,11 @@ class JobWorker:
             LOGGER.warning("租约已丢失，不再修改作业 job_id=%s", job_id)
             return
         if error_code is not None:
-            forced = None if current.status in TERMINAL_STATUSES | {PAUSED} else FAILED
-            self.queue.release(job_id, self.worker_id, status=forced, error_code=error_code)
+            forced = None if current.status in TERMINAL_STATUSES | {PAUSED, BLOCKED} else FAILED
+            self.queue.release(job_id, self.worker_id, status=forced, error_code=error_code, attempt=attempt)
             return
         forced = COMPLETED if current.status == "running" else None
-        self.queue.release(job_id, self.worker_id, status=forced)
+        self.queue.release(job_id, self.worker_id, status=forced, attempt=attempt)
 
     def run_forever(
         self,
@@ -212,14 +217,35 @@ class JobWorker:
         stop = stop_event or threading.Event()
         processed = 0
         LOGGER.info("worker 启动 worker_id=%s kinds=%s", self.worker_id, ",".join(self.kinds))
-        while not stop.is_set():
-            job = self.run_once()
-            if job is None:
-                stop.wait(self.poll_interval)
-                continue
-            processed += 1
-            if max_jobs is not None and processed >= max_jobs:
-                break
+        capabilities = tuple(kind for kind in self.kinds if kind in self.handlers)
+        finished = threading.Event()
+
+        def renew() -> None:
+            while not finished.wait(15):
+                try:
+                    self.queue.announce(self.worker_id, capabilities)
+                except Exception:
+                    LOGGER.exception("worker 心跳失败，超时后将标记为未就绪")
+
+        self.queue.announce(self.worker_id, capabilities)
+        thread = threading.Thread(target=renew, name="consumer-readiness", daemon=True)
+        thread.start()
+        try:
+            while not stop.is_set():
+                job = self.run_once()
+                if job is None:
+                    stop.wait(self.poll_interval)
+                    continue
+                processed += 1
+                if max_jobs is not None and processed >= max_jobs:
+                    break
+        finally:
+            finished.set()
+            thread.join()
+            try:
+                self.queue.withdraw(self.worker_id)
+            except Exception:
+                LOGGER.exception("worker 退出清理失败，登记将自动过期")
         LOGGER.info("worker 退出 worker_id=%s processed=%s", self.worker_id, processed)
         return processed
 

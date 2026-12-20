@@ -387,3 +387,37 @@ def test_boundary_override_is_saved_separately(client, web_service, sample_txt):
     assert web_service.repository.get_corpus(manifest.corpus.id).chapter_count == 1
     assert len(web_service.repository.list_source_chapters(manifest.corpus.id)) == 1
     assert sample_txt.read_bytes() == original
+
+
+def test_second_import_failure_preserves_original(client, web_service, sample_txt, monkeypatch):
+    files = {"source": ("book.txt", sample_txt.read_bytes(), "text/plain")}
+    first = client.post("/corpora/import", files=files, follow_redirects=False)
+    corpus_id = first.headers["location"].split("/")[2]
+    original = Path(web_service.repository.get_corpus(corpus_id).source_path)
+    stamp = original.stat().st_mtime_ns
+
+    def fail(*args):
+        raise OSError("synthetic importer failure")
+
+    monkeypatch.setattr(web_service, "import_source", fail)
+    response = client.post("/corpora/import", files=files)
+    assert response.status_code == 500
+    assert original.read_bytes() == sample_txt.read_bytes()
+    assert original.stat().st_mtime_ns == stamp
+
+
+def test_database_delete_failure_keeps_manifest(web_service, sample_txt, monkeypatch):
+    import pytest
+
+    corpus = web_service.import_source(sample_txt).corpus
+    path = web_service.importer.manifest_path(corpus)
+    before = path.read_bytes()
+
+    def fail(*args):
+        raise OSError("synthetic storage failure")
+
+    monkeypatch.setattr(web_service.repository, "delete_corpus", fail)
+    with pytest.raises(OSError):
+        web_service.delete_corpus(corpus.id)
+    assert web_service.repository.get_corpus(corpus.id)
+    assert path.read_bytes() == before

@@ -258,3 +258,44 @@ def test_review_page_explains_an_empty_queue(client):
     assert page.status_code == 200
     assert "暂时没有到期的词" in page.text
     assert "去生词本" in page.text
+
+
+def test_same_card_replay_does_not_move_two_boxes(client, web_service, vocabulary_unit):
+    from bs4 import BeautifulSoup
+
+    client.post("/vocabulary/track", data={"word": "conservation"})
+    page = client.get("/practice/review?tab=due")
+    soup = BeautifulSoup(page.text, "html.parser")
+    hidden = soup.select('input[name="review_version"]')
+    # The page shows either choice or self-grading, plus reset.
+    assert len(hidden) == 2 and len({field["value"] for field in hidden}) == 1
+    assert {field.parent["action"] for field in hidden} == {
+        "/vocabulary/review/answer", "/vocabulary/review/reset",
+    }
+    fields = {"word": "conservation", "review_version": hidden[0]["value"]}
+    assert client.post("/vocabulary/review/answer", data={**fields, "choice": "保护；节约"},
+                       follow_redirects=False).status_code == 303
+    for action in ("answer", "grade", "reset"):
+        assert client.post("/vocabulary/review/" + action, data=fields).status_code == 409
+    state = web_service.repository.get_vocabulary_review("conservation")
+    assert (state["box"], state["seen"], state["lapses"]) == (2, 1, 0)
+    client.post("/vocabulary/track", data={"action": "remove", "word": "conservation"})
+    assert client.post("/vocabulary/review/grade", data=fields).status_code == 409
+    assert web_service.repository.get_vocabulary_review("conservation") is None
+
+
+def test_old_clients_merge_distinct_unversioned_reviews(web_service):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from app.web.routes_vocabulary import _apply
+
+    waits = Barrier(6)
+
+    def submit(_):
+        waits.wait(timeout=5)
+        return _apply(web_service, {"key": "energy"}, "again")["seen"]
+
+    with ThreadPoolExecutor(6) as pool:
+        assert sorted(pool.map(submit, range(6))) == list(range(1, 7))
+    assert web_service.repository.get_vocabulary_review("energy")["lapses"] == 6

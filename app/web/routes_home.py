@@ -1,12 +1,14 @@
 import datetime as dt
 import json
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from starlette.requests import Request
 
 from app.models import Corpus, GenerationUnit, UnitStatus
+from app.novel_paths import current_novel_root
 from app.pipeline.service import ReadingStudioService
 from app.vocabulary import due_rows, study_rows
 
@@ -14,11 +16,18 @@ from .dependencies import get_service
 from .progress import draft_progress, question_numbers
 
 # 复习待办必须与错题页用同一份判定，否则首页和错题页会对同一批作答给出不同数字。
-from .routes_practice import mistake_items
+from .routes_practice import _attempt_package, mistake_items
 from .templating import templates
 
 router = APIRouter()
 TEMPLATES = templates()
+
+
+@lru_cache(maxsize=2)
+def _catalog_size(path: Path, modified_ns: int, size: int) -> int:
+    """Cache the count only, invalidating on asset replacement."""
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    return len(catalog) if isinstance(catalog, list) else 0
 
 
 @router.get("/")
@@ -32,17 +41,18 @@ def dashboard(
         for corpus in corpora
         for unit in service.repository.list_units(corpus.id)
     )
-    novel_report_path = service.config.output_dir / "context-novel" / "reports" / "chapter_detection.json"
+    root = current_novel_root(service.config)
+    novel_report_path = root / "reports" / "chapter_detection.json" if root else None
     novel_chapters = 0
     catalog_size = 0
-    if novel_report_path.exists():
+    if novel_report_path and novel_report_path.exists():
         try:
             novel_chapters = int(
                 json.loads(novel_report_path.read_text(encoding="utf-8")).get(
                     "detected_chapters", 0
                 )
             )
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, AttributeError):
             pass
     catalog_path = (
         Path(__file__).parents[2]
@@ -52,8 +62,8 @@ def dashboard(
         / "vocabulary.json"
     )
     try:
-        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-        catalog_size = len(catalog) if isinstance(catalog, list) else 0
+        info = catalog_path.stat()
+        catalog_size = _catalog_size(catalog_path, info.st_mtime_ns, info.st_size)
     except (OSError, ValueError):
         pass
     return TEMPLATES.TemplateResponse(
@@ -121,11 +131,12 @@ def review_workload(service: ReadingStudioService) -> dict[str, int]:
 def _library(service: ReadingStudioService) -> list[tuple[Corpus, GenerationUnit]]:
     """已完成、可练习的单元，按语料与章节顺序。"""
 
+    held = {row["unit_id"] for row in service.repository.list_review_samples("failed")}
     return [
         (corpus, unit)
         for corpus in service.repository.list_corpora()
         for unit in service.repository.list_units(corpus.id)
-        if unit.status == UnitStatus.COMPLETED
+        if unit.status == UnitStatus.COMPLETED and unit.id not in held
     ]
 
 
@@ -138,8 +149,8 @@ def _resume_card(
     if unit is None or unit.status != UnitStatus.COMPLETED:
         return None
     try:
-        package = service.load_package(unit.id)
-    except (FileNotFoundError, ValueError):
+        package = _attempt_package(service, unit.id, attempt)
+    except (FileNotFoundError, ValueError, HTTPException):
         return None
     progress = draft_progress(package, attempt["payload"])
     numbers = question_numbers(package)
@@ -174,7 +185,7 @@ def _unit_card(
     """没有草稿时的卡片：推荐一篇没做过的，或重做最近一篇。"""
 
     try:
-        package = service.load_package(unit.id)
+        package = service.deliverable_package(unit.id)
     except (FileNotFoundError, ValueError):
         return None
     numbers = question_numbers(package)

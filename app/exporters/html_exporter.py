@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
+from app.grading import _multiple_choice_count, marking_key
 from app.models import QuestionGroup, QuestionType, ReadingPackage
 
 from .json_exporter import _require_validated
@@ -36,11 +37,12 @@ def _render(package: ReadingPackage) -> str:
         f"{_escape(paragraph.text)}</p>"
         for paragraph in passage.paragraphs
     )
-    groups_markup = "\n".join(_render_group(group) for group in package.question_groups)
+    labels = [p.label for p in passage.paragraphs]
+    groups_markup = "\n".join(_render_group(group, labels) for group in package.question_groups)
     answers = {
         str(question.number): {
             "answer": question.answer,
-            "acceptable": question.acceptable_answers,
+            **marking_key(group, question),
             "evidenceParagraph": question.evidence_paragraph,
             "evidenceQuote": question.evidence_quote,
             "explanation": question.chinese_explanation,
@@ -61,9 +63,10 @@ def _render(package: ReadingPackage) -> str:
 body {{ max-width: 980px; margin: 0 auto; padding: 2rem; line-height: 1.65; }}
 main {{ background:white; padding:2rem 3rem; box-shadow:0 8px 30px #0001; }}
 .meta {{ color:#59636e; font-family:system-ui,sans-serif; }}
+main {{ overflow-wrap:anywhere; }} label {{ display:block; padding:.35rem; }}
 .question {{ margin:1rem 0; padding:.8rem; border-left:3px solid #ccd6df; }}
 label, select, input, button {{ font-family:system-ui,sans-serif; }}
-input[type=text], select {{ min-width:16rem; padding:.45rem; }}
+input[type=text], select {{ box-sizing:border-box; max-width:100%; width:min(100%, 20rem); padding:.45rem; }}
 button {{ padding:.65rem 1rem; margin:.5rem .5rem .5rem 0; cursor:pointer; }}
 #evidence-panel {{ margin-top:2rem; padding:1rem; background:#eef6f2; }}
 .correct {{ border-left-color:#207a4b; }} .incorrect {{ border-left-color:#b33a3a; }}
@@ -88,12 +91,16 @@ setInterval(()=>{{const s=Math.floor((Date.now()-started)/1000);timer.textConten
 const key=JSON.parse(document.getElementById('answer-key').textContent);
 const norm=v=>String(v??'').normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase();
 document.getElementById('practice-form').addEventListener('submit',event=>{{
- event.preventDefault(); let correct=0; const rows=[];
+ event.preventDefault(); let correct=0; const rows=[]; const submitted=new FormData(event.currentTarget);
  for(const [number,item] of Object.entries(key)){{
-  const fields=[...document.querySelectorAll(`[name="q${{number}}"]`)];
-  const chosen=fields.find(f=>f.checked)?.value ?? fields[0]?.value ?? '';
-  const accepted=[item.answer,...item.acceptable].map(norm); const ok=accepted.includes(norm(chosen));
-  if(ok) correct++; const block=document.getElementById(`question-${{number}}`); block.classList.add(ok?'correct':'incorrect');
+  const selected=submitted.getAll(`q${{number}}`).map(norm);
+  const chosen=new Set(selected.map(v=>Object.hasOwn(item.aliases,v)?item.aliases[v]:v));
+  const ok=chosen.size===selected.length && chosen.size===item.count && !chosen.has('') &&
+    item.sets.some(parts=>parts.every(v=>chosen.has(v)));
+  if(ok) correct++;
+  const block=document.getElementById(`question-${{number}}`);
+  block.classList.toggle('correct',ok);
+  block.classList.toggle('incorrect',!ok);
   rows.push(`<section><h3>${{number}}. ${{ok?'✓':'✗'}} — ${{escapeHtml(item.answer)}}</h3><p><b>Evidence ${{escapeHtml(item.evidenceParagraph)}}:</b> ${{escapeHtml(item.evidenceQuote)}}</p><p>${{escapeHtml(item.explanation)}}</p></section>`);
  }}
  document.getElementById('score').textContent=`Score: ${{correct}} / ${{Object.keys(key).length}}`;
@@ -102,15 +109,16 @@ document.getElementById('practice-form').addEventListener('submit',event=>{{
 }});
 document.getElementById('show-analysis').addEventListener('click',()=>document.getElementById('evidence-panel').scrollIntoView({{behavior:'smooth'}}));
 function escapeHtml(value){{const node=document.createElement('div');node.textContent=value??'';return node.innerHTML}}
+function escapeAttr(value){{return escapeHtml(value).replace(/"/g,'&quot;')}}
 const vocab=JSON.parse(document.getElementById('vocabulary-data').textContent);
-document.getElementById('vocabulary').innerHTML=vocab.map(v=>`<p><span class="vocab" title="${{escapeHtml((v.collocations||[]).join(', '))}}"><b>${{escapeHtml(v.word)}}</b></span> ${{escapeHtml(v.pronunciation||'')}} · ${{escapeHtml(v.part_of_speech||'')}} · ${{escapeHtml(v.chinese_meaning||'')}}<br>${{escapeHtml(v.example||'')}}</p>`).join('');
+document.getElementById('vocabulary').innerHTML=vocab.map(v=>`<p><span class="vocab" title="${{escapeAttr((v.collocations||[]).join(', '))}}"><b>${{escapeHtml(v.word)}}</b></span> ${{escapeHtml(v.pronunciation||'')}} · ${{escapeHtml(v.part_of_speech||'')}} · ${{escapeHtml(v.chinese_meaning||'')}}<br>${{escapeHtml(v.example||'')}}</p>`).join('');
 </script>
 </main></body></html>"""
 
 
-def _render_group(group: QuestionGroup) -> str:
+def _render_group(group: QuestionGroup, labels: list[str]) -> str:
     options = "".join(f"<li>{_escape(option)}</li>" for option in group.options)
-    questions = "".join(_render_question(group, question.number, question.prompt) for question in group.questions)
+    questions = "".join(_render_question(group, question.number, question.prompt, labels) for question in group.questions)
     limit = f" (NO MORE THAN {group.word_limit} WORDS)" if group.word_limit else ""
     return (
         f"<section><h3>{_escape(group.type.value.replace('_', ' ').title())}</h3>"
@@ -119,11 +127,20 @@ def _render_group(group: QuestionGroup) -> str:
     )
 
 
-def _render_question(group: QuestionGroup, number: int, prompt: str) -> str:
+def _render_question(group: QuestionGroup, number: int, prompt: str, labels: list[str]) -> str:
     name = f"q{number}"
-    if group.type in {QuestionType.MULTIPLE_CHOICE, QuestionType.MATCHING_HEADINGS, QuestionType.MATCHING_INFORMATION}:
+    if group.type == QuestionType.MULTIPLE_CHOICE and group.options:
+        kind = "checkbox" if _multiple_choice_count(group.instructions) > 1 else "radio"
+        control = "".join(
+            f'<label><input type="{kind}" name="{name}" value="{_escape(option)}"> {_escape(option)}</label>'
+            for option in group.options
+        )
+    elif group.type == QuestionType.MATCHING_INFORMATION or (
+        group.type == QuestionType.MATCHING_HEADINGS and group.options
+    ):
+        values = labels if group.type == QuestionType.MATCHING_INFORMATION else group.options
         choices = "".join(
-            f'<option value="{_escape(option)}">{_escape(option)}</option>' for option in group.options
+            f'<option value="{_escape(option)}">{_escape(option)}</option>' for option in values
         )
         control = f'<select name="{name}"><option value="">Select…</option>{choices}</select>'
     elif group.type in {QuestionType.TRUE_FALSE_NOT_GIVEN, QuestionType.YES_NO_NOT_GIVEN}:
@@ -138,7 +155,10 @@ def _render_question(group: QuestionGroup, number: int, prompt: str) -> str:
         )
     else:
         control = f'<input type="text" name="{name}" autocomplete="off">'
-    return f'<div class="question" id="question-{number}"><p><b>{number}.</b> {_escape(prompt)}</p>{control}</div>'
+    return (
+        f'<div class="question" id="question-{number}" role="group" aria-labelledby="prompt-{number}">'
+        f'<p id="prompt-{number}"><b>{number}.</b> {_escape(prompt)}</p>{control}</div>'
+    )
 
 
 def _escape(value: object) -> str:

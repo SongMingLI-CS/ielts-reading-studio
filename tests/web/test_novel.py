@@ -333,3 +333,76 @@ def test_legacy_single_directory_migrates_into_its_own_book(client, web_service)
     assert log["attributed_to"]["matched_chapters"] == 1
     # 只增不删：旧目录里的原件还在
     assert (legacy_output / "html" / "第0001章.html").is_file()
+
+
+def test_home_uses_active_book_and_reuses_catalog_count(client, web_service, monkeypatch):
+    from pathlib import Path
+
+    from app.web import novel_library, routes_home
+
+    book = "010203040506"
+    novel_library.write_index(web_service, {"active": book, "books": {book: {}}})
+    report = novel_library.book_paths(web_service, book).report
+    novel_library.write_json(report, {"detected_chapters": 74})
+    assert client.get("/").context["novel_chapters"] == 74
+    original = Path.read_text
+    reads = []
+
+    def observe(path, *args, **kwargs):
+        if path.name == "vocabulary.json":
+            reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", observe)
+    routes_home._catalog_size.cache_clear()
+    assert client.get("/").context["catalog_size"] > 0
+    assert client.get("/").context["catalog_size"] > 0
+    assert len(reads) == 1
+
+
+def test_queue_owns_novel_progress_even_when_file_is_stale(client, web_service):
+    from pydantic import SecretStr
+
+    _import(client, "offline.txt")
+    book = library.active_book_id(web_service)
+    paths = library.book_paths(web_service, book)
+    web_service.config.deepseek_api_key = SecretStr("synthetic")
+    library.write_json(paths.run, {"status": "running", "description": "orphaned file"})
+    data = {"book": book, "chapter": 1, "confirmation": "确认生成样章"}
+    response = client.post("/novel/generate-sample", data=data, follow_redirects=False)
+    assert response.status_code == 303
+    job, = web_service.queue.list_jobs()
+    assert job.payload["run_id"] == job.id
+    assert job.payload["config_path"] != str(paths.config)
+    assert "已排队" in client.get(f"/novel?book={book}").text
+    assert "orphaned file" not in client.get(f"/novel?book={book}").text
+    assert client.post("/novel/generate-sample", data=data).status_code == 409
+    assert web_service.queue.cancel(job.id)
+    assert "已取消" in client.get(f"/novel?book={book}").text
+    assert client.post("/novel/generate-sample", data=data, follow_redirects=False).status_code == 303
+    next_job, = [item for item in web_service.queue.list_jobs() if item.id != job.id]
+    assert next_job.payload["config_path"] != job.payload["config_path"]
+
+
+def test_novel_enqueue_refusal_has_no_phantom_run(client, web_service, monkeypatch):
+    from pydantic import SecretStr
+
+    from app.pipeline.queue import QueueLimitError
+
+    _import(client, "offline.txt")
+    book = library.active_book_id(web_service)
+    paths = library.book_paths(web_service, book)
+    web_service.config.deepseek_api_key = SecretStr("synthetic")
+    library.write_json(paths.run, {"status": "completed", "description": "before"})
+    before = paths.run.read_bytes()
+
+    def refuse(**kwargs):
+        raise QueueLimitError("full")
+
+    monkeypatch.setattr(web_service.queue, "enqueue", refuse)
+    response = client.post("/novel/generate-batch",
+                           data={"book": book, "start": 1, "end": 2, "confirmation": "确认批量生成"})
+    assert response.status_code == 429
+    assert paths.run.read_bytes() == before
+    assert not list(paths.output.rglob("*.yaml"))
+    assert web_service.queue.list_jobs() == []

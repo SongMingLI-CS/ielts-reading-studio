@@ -149,3 +149,51 @@ def test_worker_executes_a_real_reading_job_with_a_fake_provider(tmp_path: Path)
     assert all(
         unit.status.value == "completed" for unit in studio.repository.list_job_units(job["id"])
     )
+
+
+def test_direct_execution_claims_only_requested_job_and_holds_a_lease(tmp_path, monkeypatch):
+    import pytest
+
+    from app.pipeline.batch_runner import BatchRunner, BatchRunSummary
+    from app.storage.lease import owns_job
+
+    queue, database = make_queue(tmp_path)
+    config = AppConfig(base_dir=tmp_path, output_dir=tmp_path / "output", database_path=database.path)
+    service = ReadingStudioService(config, provider=DeterministicProvider())
+    for job_id in ("a", "b"):
+        queue.enqueue(corpus_id="corpus-1", job_id=job_id, payload={"unit_ids": ["test"]})
+
+    def observe(_self, job_id):
+        leased = queue.get(job_id)
+        assert leased.worker_id and owns_job(job_id)
+        assert leased.attempts == 1 and leased.status == "running"
+        assert queue.get("a").status == "queued"
+        return BatchRunSummary(job_id=job_id)
+
+    monkeypatch.setattr(BatchRunner, "run", observe)
+    service.run_job("b")
+    assert queue.get("b").status == "completed" and queue.get("b").worker_id is None
+    queue.claim("other")
+    with pytest.raises(ValueError):
+        service.run_job("a")
+    assert queue.get("a").worker_id == "other"
+
+
+def test_revoked_sample_blocks_queued_batch_before_first_model_request(tmp_path):
+    source = tmp_path / "book.txt"
+    source.write_text("\n".join(f"第{n}章\n" + "正文。" * 200 for n in range(1, 5)), "utf-8")
+    provider = DeterministicProvider()
+    service = ReadingStudioService(AppConfig(
+        base_dir=tmp_path, output_dir=tmp_path / "output", database_path=tmp_path / "state.db"
+    ), provider=provider)
+    corpus = service.import_source(source).corpus
+    level = Difficulty.STANDARD
+    sample = service.generate_sample(corpus.id, level, default_question_types(level))
+    service.approve_sample(corpus.id, sample.unit_id)
+    job = service.create_job(corpus.id, [2])
+    service.repository.upsert_review_samples([{"unit_id": sample.unit_id}])
+    service.decide_sample(sample.unit_id, approved=False)
+    provider.requests.clear()
+    result = JobWorker(service).run_once()
+    assert result.id == job["id"] and result.status == "blocked"
+    assert result.worker_id is None and not provider.requests

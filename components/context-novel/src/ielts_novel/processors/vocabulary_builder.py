@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
 
 from ielts_novel.models import VocabularyItem
 from ielts_novel.processors.vocabulary_selector import (
@@ -93,6 +96,7 @@ class BuildReport:
     accepted: int = 0
     rejected: int = 0
     requests: int = 0
+    unknown_requests: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
     elapsed_seconds: float = 0.0
@@ -105,6 +109,7 @@ class BuildReport:
             "accepted": self.accepted,
             "rejected": self.rejected,
             "requests": self.requests,
+            "unknown_requests": self.unknown_requests,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "elapsed_seconds": round(self.elapsed_seconds, 1),
@@ -285,6 +290,42 @@ def _valid(items: list, bucket: Bucket, seen: set[str]) -> tuple[list[Vocabulary
 
 
 
+def _batch_key(bucket: str, index: int) -> str:
+    return f"{bucket}#{index}#d{len(DOMAINS)}"
+
+
+def _atomic_json(path: Path, value) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(value, handle, ensure_ascii=False, indent=1)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def _exclusive_build(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("词表正在构建或无法加锁") from exc
+        yield
+
+
 class VocabularyBuilder:
     """Builds the 5000-7000 item IELTS catalogue in resumable, quota-controlled batches."""
 
@@ -310,6 +351,8 @@ class VocabularyBuilder:
         self.seed = list(seed or [])
         self.buckets = buckets
         self._lock = threading.Lock()
+        self._usage = {"requests": 0, "unknown_requests": 0, "input_tokens": 0, "output_tokens": 0}
+        self._split: dict[str, dict] = {}
 
     def _load(self) -> tuple[dict[str, VocabularyItem], set[str], dict[str, int]]:
         items: dict[str, VocabularyItem] = {item.lemma.lower(): item for item in self.seed}
@@ -320,7 +363,16 @@ class VocabularyBuilder:
             for payload in saved.get("items", []):
                 item = VocabularyItem.model_validate(payload)
                 items.setdefault(item.lemma.lower(), item)
-            done = set(saved.get("done_batches", []))
+            for key, value in saved.get("usage", {}).items():
+                if key in self._usage:
+                    self._usage[key] = int(value)
+            self._split = saved.get("split_batches", {})
+            for key in saved.get("done_batches", []):
+                # Older checkpoints wrote bucket#rN#index but looked up bucket#index#dN.
+                parts = key.split("#")
+                if len(parts) == 3 and parts[1].startswith("r") and parts[2].isdigit():
+                    key = _batch_key(parts[0], int(parts[2]))
+                done.add(key)
             attempts = {str(key): int(value) for key, value in (saved.get("attempts") or {}).items()}
         return self._merge_existing_metadata(items), done, attempts
 
@@ -332,10 +384,9 @@ class VocabularyBuilder:
         """
         if not self.path.exists():
             return items
-        try:
-            existing = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return items
+        existing = json.loads(self.path.read_text(encoding="utf-8"))
+        if not isinstance(existing, list):
+            raise TypeError("已有词表格式异常，请先核对文件")
         for payload in existing:
             item = VocabularyItem.model_validate(payload)
             current = items.get(item.lemma.lower())
@@ -352,62 +403,68 @@ class VocabularyBuilder:
         return items
 
     def _save(self, items: dict[str, VocabularyItem], done: set[str], attempts: dict[str, int]) -> None:
-        self.partial_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.partial_path.with_suffix(".json.tmp")
-        temporary.write_text(
-            json.dumps(
-                {"items": [item.model_dump(mode="json") for item in items.values()], "done_batches": sorted(done), "attempts": dict(sorted(attempts.items()))},
-                ensure_ascii=False,
-                indent=1,
-            ),
-            encoding="utf-8",
-        )
-        temporary.replace(self.partial_path)
+        _atomic_json(self.partial_path, {
+            "items": [item.model_dump(mode="json") for item in items.values()],
+            "done_batches": sorted(done), "attempts": dict(sorted(attempts.items())),
+            "usage": self._usage, "split_batches": self._split,
+        })
 
     def build(self, *, rounds: int = 8) -> BuildReport:
-        """Generate until the catalogue reaches the target, re-computing deficits after each round."""
+        with _exclusive_build(self.partial_path):
+            return self._build(rounds)
+
+    def _build(self, rounds: int) -> BuildReport:
         report = BuildReport(requested=self.target)
         started = time.monotonic()
         items, done, attempts = self._load()
+        attempted_this_run: set[str] = set()
         for round_index in range(1, rounds + 1):
             if round_index > 1 and len(items) >= self.target:
                 break
             buckets = self.buckets if (self.buckets is not None and round_index == 1) else deficit_buckets(self.target, count_buckets(list(items.values())))
             if not buckets:
                 break
-            self._run_round(round_index, buckets, items, done, attempts, report)
+            self._run_round(round_index, buckets, items, done, attempts, report, attempted_this_run)
         ordered = sorted(items.values(), key=lambda item: (item.cefr, item.category, item.lemma))
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps([item.model_dump(mode="json") for item in ordered], ensure_ascii=False, indent=1), encoding="utf-8")
+        _atomic_json(self.path, [item.model_dump(mode="json") for item in ordered])
         report.accepted = len(ordered)
         report.elapsed_seconds = time.monotonic() - started
         return report
 
-    def _run_round(self, round_index: int, buckets: list[Bucket], items: dict[str, VocabularyItem], done: set[str], attempts: dict[str, int], report: BuildReport) -> None:
+    def _run_round(self, round_index: int, buckets: list[Bucket], items: dict[str, VocabularyItem], done: set[str], attempts: dict[str, int], report: BuildReport, attempted_this_run: set[str]) -> None:
         jobs: list[tuple[Bucket, int, int]] = []
         for bucket in buckets:
-            # Attempts are counted per bucket and bounded, so re-running the same command never pays
-            # twice for the same under-delivering batch, while a higher target or a wider domain set
-            # (the salt) legitimately opens fresh attempts.
-            salt = f"d{len(DOMAINS)}"
             wanted_total = round(self.target * CATEGORY_RATIOS[bucket.category] * CEFR_RATIOS[bucket.cefr])
             cap = max(2, -(-wanted_total // self.batch_size) + 1)
-            used = attempts.get(bucket.key, 0)
-            if used >= cap:
-                continue
-            batches = max(1, -(-bucket.target // self.batch_size))
-            for index in range(batches):
-                attempt_index = used + index
-                if attempt_index >= cap:
-                    break
-                key = f"{bucket.key}#{attempt_index}#{salt}"
-                if key in done:
+            remaining = bucket.target
+            # A successful later future must not hide holes left by earlier failures.
+            for index in range(cap):
+                key = _batch_key(bucket.key, index)
+                if key in done or key in attempted_this_run:
                     continue
-                jobs.append((bucket, attempt_index, min(self.batch_size, bucket.target - index * self.batch_size) or self.batch_size))
+                if remaining <= 0:
+                    break
+                size = self._split.get(key, {}).get("size", min(self.batch_size, remaining))
+                jobs.append((bucket, index, size))
+                attempted_this_run.add(key)
+                remaining -= size
         self.log(f"第 {round_index} 轮：目标 {self.target} 条，已有 {len(items)} 条，待生成 {len(jobs)} 批")
         if not jobs:
             return
         recent: list[str] = []
+
+        def record_usage(input_tokens=None, output_tokens=None):
+            valid_in = type(input_tokens) is int and input_tokens >= 0
+            valid_out = type(output_tokens) is int and output_tokens >= 0
+            with self._lock:
+                for name, value in (
+                    ("requests", 1), ("unknown_requests", int(not (valid_in and valid_out))),
+                    ("input_tokens", input_tokens if valid_in else 0),
+                    ("output_tokens", output_tokens if valid_out else 0),
+                ):
+                    self._usage[name] += value
+                    setattr(report, name, getattr(report, name) + value)
 
         def generate(bucket: Bucket, index: int, size: int):
             with self._lock:
@@ -415,36 +472,54 @@ class VocabularyBuilder:
                 start = (index * 150) % max(1, len(ordered))
                 avoid = recent[-120:] + (ordered[start:] + ordered[:start])[:60]
             domain = DOMAINS[index % len(DOMAINS)]
-            payload, input_tokens, output_tokens = self.provider.complete_json(
-                system=SYSTEM_PROMPT,
-                user=_prompt(bucket, size, avoid, domain),
-                max_tokens=min(8000, max(3000, size * 120)),
-            )
-            return list(payload.get("items", [])), input_tokens, output_tokens
+            try:
+                payload, input_tokens, output_tokens = self.provider.complete_json(
+                    system=SYSTEM_PROMPT,
+                    user=_prompt(bucket, size, avoid, domain),
+                    max_tokens=min(8000, max(3000, size * 120)),
+                )
+            except Exception:
+                record_usage()
+                raise
+            record_usage(input_tokens, output_tokens)
+            if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+                raise TypeError("模型没有返回词条数组")
+            return payload["items"]
 
         def run(job: tuple[Bucket, int, int]):
             bucket, index, size = job
-            try:
-                items_out, input_tokens, output_tokens = generate(bucket, index, size)
-            except Exception:
-                if size <= 15:
-                    raise
-                midpoint = size // 2
+            key = _batch_key(bucket.key, index)
+            with self._lock:
+                pending = self._split.get(key)
+            if pending is None:
+                try:
+                    return generate(bucket, index, size)
+                except Exception:
+                    if size <= 15:
+                        raise
+                pending = {"size": size}
+                with self._lock:
+                    self._split[key] = pending
+                    self._save(items, done, attempts)
+            midpoint = size // 2
+            if "first" not in pending:
                 first = generate(bucket, index, midpoint)
-                second = generate(bucket, index + len(DOMAINS), size - midpoint)
-                items_out = first[0] + second[0]
-                input_tokens = first[1] + second[1]
-                output_tokens = first[2] + second[2]
-            return bucket, index, items_out, input_tokens, output_tokens
+                with self._lock:
+                    pending["first"] = first
+                    self._save(items, done, attempts)
+            second = generate(bucket, index + len(DOMAINS), size - midpoint)
+            return pending["first"] + second
 
         with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
             futures = {pool.submit(run, job): job for job in jobs}
             for future in as_completed(futures):
                 bucket, index, _size = futures[future]
-                key = f"{bucket.key}#r{round_index}#{index}"
+                key = _batch_key(bucket.key, index)
                 try:
-                    bucket, index, raw_items, input_tokens, output_tokens = future.result()
+                    raw_items = future.result()
                 except Exception as exc:  # noqa: BLE001 - one failed batch must not stop the build
+                    with self._lock:
+                        self._save(items, done, attempts)
                     report.failures.append(f"{key}: {type(exc).__name__}")
                     self.log(f"批次 {key} 失败：{type(exc).__name__}")
                     continue
@@ -454,9 +529,7 @@ class VocabularyBuilder:
                         items.setdefault(item.lemma.lower(), item)
                         recent.append(item.lemma.lower())
                     done.add(key)
-                    report.requests += 1
-                    report.input_tokens += input_tokens
-                    report.output_tokens += output_tokens
+                    self._split.pop(key, None)
                     report.rejected += rejected
                     report.buckets[bucket.key] = report.buckets.get(bucket.key, 0) + len(accepted)
                     attempts[bucket.key] = max(attempts.get(bucket.key, 0), index + 1)

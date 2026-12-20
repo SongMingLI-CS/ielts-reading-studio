@@ -26,6 +26,7 @@
 {% if type_stats %}
 <section class="config-block">
   <header class="config-head"><div><h2>按题型的正确率</h2><p>哪一种题型最弱，一眼能看出来；错题本可以只筛这一种。</p></div></header>
+  {% if has_reconstructions %}<p>部分旧记录仅保存了原始成绩。题型统计和错题按可用题包复算，仅供参考。</p>{% endif %}
   <ul class="stat-bars">
     {% for stat in type_stats %}
     <li>
@@ -66,7 +67,7 @@
     {% for row in rows[:50] %}
       <tr>
         <td>{{ row.submitted_at }}</td>
-        <td>{{ row.package.passage.title }}</td>
+        <td>{{ row.package.passage.title }}{% if "results" not in row.attempt.payload %} <small>旧记录 · 逐题复算仅供参考</small>{% endif %}</td>
         <td>{{ row.correct }} / {{ row.total }}</td>
         <td>{{ row.accuracy }}%</td>
         <td>{{ row.elapsed // 60 }}:{{ '%02d'|format(row.elapsed % 60) }}</td>

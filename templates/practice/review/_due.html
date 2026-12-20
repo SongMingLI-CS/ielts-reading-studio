@@ -25,6 +25,7 @@
   {% if options %}
   <form class="option-list" action="/vocabulary/review/answer" method="post">{{ csrf_field() }}
     <input type="hidden" name="word" value="{{ card.word }}">
+    <input type="hidden" name="review_version" value="{{ card.review_version }}">
     <input type="hidden" name="mode" value="{{ mode }}">
     <input type="hidden" name="return_to" value="{{ base_url }}">
     <p class="option-hint">选一个最接近的中文释义：</p>
@@ -41,6 +42,7 @@
   <p class="word-meaning">{{ card.chinese_meaning or '（暂无释义）' }}</p>
   <form class="grade-row" action="/vocabulary/review/grade" method="post">{{ csrf_field() }}
     <input type="hidden" name="word" value="{{ card.word }}">
+    <input type="hidden" name="review_version" value="{{ card.review_version }}">
     <input type="hidden" name="mode" value="{{ mode }}">
     <input type="hidden" name="return_to" value="{{ base_url }}">
     <button type="submit" name="outcome" value="again" class="danger">不认识</button>
@@ -61,6 +63,7 @@
     <a class="button ghost" href="/vocabulary?focus={{ card.key }}">看这个词的详情</a>
     <form action="/vocabulary/review/reset" method="post">{{ csrf_field() }}
       <input type="hidden" name="word" value="{{ card.word }}">
+      <input type="hidden" name="review_version" value="{{ card.review_version }}">
       <input type="hidden" name="return_to" value="{{ base_url }}">
       <button type="submit" class="ghost">清空该词进度</button>
     </form>

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextvars import ContextVar
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -32,10 +33,11 @@ class AuthorAgent:
         self.provider = provider
         self.config = config
         self.results: list[ModelResult] = []
+        self._latest: ContextVar[ModelResult | None] = ContextVar("model_result", default=None)
 
     @property
     def last_result(self) -> ModelResult | None:
-        return self.results[-1] if self.results else None
+        return self._latest.get()
 
     def create_brief(self, unit: GenerationUnit, source_text: str) -> SourceBrief:
         user = _json_context(
@@ -117,6 +119,7 @@ class AuthorAgent:
 
     def _call(self, request: ModelRequest, model_type: type[T]) -> T:
         result = self.provider.complete_json(request)
+        self._latest.set(result)
         self.results.append(result)
         try:
             return model_type.model_validate(result.payload)

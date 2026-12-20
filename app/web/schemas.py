@@ -16,6 +16,7 @@ class ReadingUIState(BaseModel):
 
 
 class PracticeSubmission(BaseModel):
+    package_version: str | None = Field(None, pattern="^[a-f0-9]{64}$")
     attempt_id: str | None = Field(None, min_length=1, max_length=100)
     answers: dict[str, str | list[str]] = Field(default_factory=dict)
     elapsed_seconds: int | None = Field(None, ge=0)
@@ -35,6 +36,7 @@ class PracticeSaveResult(BaseModel):
 
 
 class PracticeStart(BaseModel):
+    package_version: str | None = Field(None, pattern="^[a-f0-9]{64}$")
     attempt_id: str = Field(min_length=1, max_length=100)
     mode: str = Field("study", pattern="^(study|exam)$")
     minutes: int = Field(20, ge=1, le=60)
@@ -59,3 +61,4 @@ class PracticeResult(BaseModel):
     elapsed_seconds: int | None = None
     redirect_url: str | None = None
     results: list[AnswerResult]
+    reconstructed: bool = False

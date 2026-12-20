@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}修订题包 · Learning Studio{% endblock %}
+{% block content %}
+<section class="config-block">
+  <a class="text-link" href="/review">返回审阅队列</a>
+  <h1>修订第 {{ unit.ordinal }} 篇</h1>
+  <p>请核对来源摘要、英文文章与题组。保留原难度和题型顺序，检查答案、段落编号与原文证据。</p>
+  <p>此处仅在本地校验。修订后仍需复审才可交付，已有作答沿用原题包。</p>
+  <p class="inline-note plain">{{ unit.difficulty.value }} · {{ unit.question_types|map(attribute="value")|join(" · ") }}</p>
+  {% if error %}<p role="alert" class="library-flash">{{ error }}</p>{% endif %}
+  <form method="post" action="/review/{{ unit.id }}/revision">{{ csrf_field() }}
+    <input type="hidden" name="base_version" value="{{ base_version }}">
+    <label for="content">题包内容（JSON）</label>
+    <textarea name="content" id="content" rows="24" cols="28" style="display:block;width:100%;max-width:100%;box-sizing:border-box;resize:vertical;font-size:1rem" spellcheck="false" required>{{ content }}</textarea>
+    <label for="note">修订说明</label>
+    <input name="note" id="note" type="text" required maxlength="500" value="{{ note or '' }}">
+    <button type="submit">质检并保存修订稿</button>
+  </form>
+</section>
+{% endblock %}

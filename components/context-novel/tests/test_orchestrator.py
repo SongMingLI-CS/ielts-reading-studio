@@ -245,3 +245,29 @@ def test_c1_uplift_stops_when_the_target_share_is_already_met():
     assert c1_share(converted) == 1.0
     assert uplift_c1_share(source, converted, catalog, target_share=0.2) == converted
 
+
+
+def test_checkpoint_requires_same_source_catalog_and_model(tmp_path):
+    from ielts_novel.orchestrator import chunk_identity
+
+    source = Chapter(chapter_id=1, chapter_title="标题", paragraphs=[Paragraph(id="p1", text="合成段落")])
+    item = VocabularyItem(word="test", lemma="test", meaning="测试", part_of_speech="noun", cefr="B2")
+    config = AppConfig(output_dir=tmp_path)
+    identity = chunk_identity(source, [item], ["term"], config)
+    assert identity == chunk_identity(source, [item], ["term"], config)
+    assert identity != chunk_identity(source, [item], ["other"], config)
+    assert identity != chunk_identity(source, [], ["term"], config)
+    assert identity != chunk_identity(source, [item], ["term"], config.model_copy(update={"deepseek_model": "other"}))
+    source.paragraphs[0].text += "已更改"
+    assert identity != chunk_identity(source, [item], ["term"], config)
+
+
+def test_reordered_paragraphs_are_rejected():
+    source = Chapter(chapter_id=1, chapter_title="合成", paragraphs=[
+        Paragraph(id=str(i), text="虚构的例句。") for i in [1, 2]
+    ])
+    result = ConvertedChapter(chapter_id=1, chapter_title="合成", paragraphs=[
+        ConvertedParagraph(id=str(i), converted_text="虚构的例句。", inserted_terms=[]) for i in [2, 1]
+    ])
+    report = QualityChecker().check(source, result)
+    assert "paragraph_order_mismatch" in report.issues

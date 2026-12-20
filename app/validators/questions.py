@@ -35,6 +35,7 @@ def validate_questions(
     existing_questions: Sequence[QuestionStem] | None = None,
     *,
     unit_id: str = "",
+    duplicate_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
 ):
     report = ReportBuilder("questions")
     paragraphs = {paragraph.label: paragraph.text for paragraph in passage.paragraphs}
@@ -75,6 +76,7 @@ def validate_questions(
         report,
         unit_id=unit_id,
         existing_questions=existing_questions or (),
+        duplicate_threshold=duplicate_threshold,
     )
 
     evidence_checks = len(questions) - sum(
@@ -257,10 +259,11 @@ def _validate_question_similarity(
     *,
     unit_id: str,
     existing_questions: Sequence[QuestionStem],
+    duplicate_threshold: float,
 ) -> None:
     """拦下"换汤不换药"的题：同篇内部高度重合，或与已完成篇目几乎相同。
 
-    同篇内部的阈值更严格（0.8），跨篇用 0.72。触发后 issue 会进入返工流程，
+    同篇内部的阈值更严格（0.8），跨篇使用配置值（默认 0.72）。触发后 issue 会进入返工流程，
     作者/考官 Agent 拿到题干编号重写；改不动就转人工审阅，不会静默放行。
     """
     stems = stems_from_groups(unit_id or "candidate", groups)
@@ -285,7 +288,7 @@ def _validate_question_similarity(
         best: tuple[float, QuestionStem] | None = None
         for candidate in existing_questions:
             duplicate, score = is_duplicate(
-                stem.text, candidate.text, threshold=DEFAULT_SIMILARITY_THRESHOLD
+                stem.text, candidate.text, threshold=duplicate_threshold
             )
             if duplicate and (best is None or score > best[0]):
                 best = (score, candidate)

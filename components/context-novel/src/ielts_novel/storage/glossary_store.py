@@ -25,7 +25,70 @@ class GlossaryStore:
                     payload TEXT NOT NULL
                 )"""
             )
+            self.connection.execute(
+                "CREATE TABLE IF NOT EXISTS chapter_terms (chapter_id INTEGER, lemma TEXT, "
+                "n INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(chapter_id, lemma))"
+            )
+            self.connection.execute(
+                "CREATE TABLE IF NOT EXISTS glossary_baseline (lemma TEXT PRIMARY KEY, payload TEXT)"
+            )
+            self.connection.execute("CREATE INDEX IF NOT EXISTS terms_by_lemma ON chapter_terms(lemma)")
             self.connection.commit()
+
+    def record_chapter(self, chapter_id: int, items: list[VocabularyItem]) -> None:
+        """Replace one chapter's contributions in a single transaction.
+
+        Historical aggregates lack chapter-level detail. Preserve each as a fixed
+        baseline once, then calculate new contributions from the per-chapter ledger.
+        """
+        entries = {}
+        counts = {}
+        for item in items:
+            entries[item.lemma] = item.model_dump_json()
+            counts[item.lemma] = counts.get(item.lemma, 0) + 1
+        db = self.connection
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            affected = set(entries) | {row[0] for row in db.execute(
+                "SELECT lemma FROM chapter_terms WHERE chapter_id=?", (chapter_id,)
+            )}
+            db.execute("DELETE FROM chapter_terms WHERE chapter_id=?", (chapter_id,))
+            db.executemany(
+                "INSERT INTO chapter_terms(chapter_id,lemma,n,payload) VALUES(?,?,?,?)",
+                [(chapter_id, key, counts[key], value) for key, value in entries.items()],
+            )
+            for lemma in sorted(affected):
+                db.execute(
+                    "INSERT OR IGNORE INTO glossary_baseline(lemma,payload) "
+                    "VALUES(?,(SELECT payload FROM glossary WHERE lemma=?))", (lemma, lemma),
+                )
+                raw = db.execute("SELECT payload FROM glossary_baseline WHERE lemma=?", (lemma,)).fetchone()[0]
+                baseline = VocabularyItem.model_validate_json(raw) if raw else None
+                rows = db.execute(
+                    "SELECT chapter_id,n,payload FROM chapter_terms WHERE lemma=? ORDER BY chapter_id", (lemma,)
+                ).fetchall()
+                if not rows and baseline is None:
+                    db.execute("DELETE FROM glossary WHERE lemma=?", (lemma,))
+                    continue
+                if rows:
+                    item = VocabularyItem.model_validate_json(rows[-1][2])
+                    first, last = rows[0][0], rows[-1][0]
+                    total = sum(row[1] for row in rows)
+                    if baseline:
+                        total += baseline.occurrence_count
+                        first = min(first, baseline.first_chapter or first)
+                        last = max(last, baseline.last_chapter or last)
+                    item = item.model_copy(update={
+                        "first_chapter": first, "last_chapter": last, "occurrence_count": total,
+                        "review_schedule": [first + 1, first + 3, first + 7],
+                    })
+                else:
+                    item = baseline
+                db.execute(
+                    "INSERT INTO glossary(lemma,payload) VALUES(?,?) "
+                    "ON CONFLICT(lemma) DO UPDATE SET payload=excluded.payload",
+                    (lemma, item.model_dump_json()),
+                )
 
     def record_occurrence(self, item: VocabularyItem, chapter_id: int) -> VocabularyItem:
         existing = self.get(item.lemma)

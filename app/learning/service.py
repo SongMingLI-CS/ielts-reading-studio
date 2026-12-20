@@ -149,6 +149,11 @@ class LearningService:
 
     def generate_guide(self, document_id: str, section_id: str) -> StudyGuide:
         doc, section = self.section(document_id, section_id)
+        with self.studio.store.resource_gate("learning", doc.id, section.id, "guide"):
+            return self._generate_guide(doc, section)
+
+    def _generate_guide(self, doc: StudyDocument, section: StudySection) -> StudyGuide:
+        document_id, section_id = doc.id, section.id
         cached = self.get_guide(document_id, section_id)
         if cached:
             return cached
@@ -203,6 +208,11 @@ class LearningService:
 
     def generate_vocabulary(self, document_id: str, section_id: str) -> ReadingGlossary:
         doc, section = self.section(document_id, section_id)
+        with self.studio.store.resource_gate("learning", doc.id, section.id, "vocabulary"):
+            return self._generate_vocabulary(doc, section)
+
+    def _generate_vocabulary(self, doc: StudyDocument, section: StudySection) -> ReadingGlossary:
+        document_id, section_id = doc.id, section.id
         progress = self.progress(document_id).get(section_id, {})
         cached = progress.get("reading_glossary")
         if cached:
@@ -273,6 +283,8 @@ class LearningService:
     def update_progress(self, document_id: str, section_id: str, changes: dict) -> dict:
         self.section(document_id, section_id)
         with self.engine.begin() as c:
+            # Serialize the read/merge/write only. No model call holds a DB lock.
+            c.exec_driver_sql("BEGIN IMMEDIATE")
             existing = c.scalar(
                 select(study_progress.c.payload).where(
                     study_progress.c.document_id == document_id,
