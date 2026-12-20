@@ -406,3 +406,27 @@ def test_novel_enqueue_refusal_has_no_phantom_run(client, web_service, monkeypat
     assert paths.run.read_bytes() == before
     assert not list(paths.output.rglob("*.yaml"))
     assert web_service.queue.list_jobs() == []
+
+
+def test_novel_upload_preserves_damaged_receipt_and_current_book(client, web_service):
+    assert _import(client, "first.txt").status_code == 303
+    previous = library.index_path(web_service).read_bytes()
+    body = _novel_bytes() + "附录".encode()
+    path = library.input_root(web_service) / "uploads" / hashlib.sha256(body).hexdigest() / "source.txt"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"unmatched copy")
+    response = _import(client, "second.txt", body)
+    assert response.status_code == 409
+    assert path.read_bytes() == b"unmatched copy"
+    assert library.index_path(web_service).read_bytes() == previous
+    assert not list(path.parent.parent.glob("*.upload"))
+
+
+def test_corrupt_book_index_is_not_rebuilt_from_the_incoming_upload(client, web_service):
+    index = library.index_path(web_service)
+    index.parent.mkdir(parents=True, exist_ok=True)
+    index.write_bytes(b"{damaged")
+    assert _import(client, "new.txt").status_code == 409
+    assert index.read_bytes() == b"{damaged"
+    assert library.migrate_legacy(web_service)["notes"]
+    assert index.read_bytes() == b"{damaged"

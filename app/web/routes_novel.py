@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import re
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
@@ -22,7 +22,6 @@ from ielts_novel.orchestrator import estimate_dry_run
 from ielts_novel.processors.chapter_parser import (
     ChapterDetectionError,
     parse_novel,
-    write_detection_report,
 )
 from starlette.requests import Request
 
@@ -30,6 +29,7 @@ from app.pipeline.novel_runner import failure_hint, failure_label
 from app.pipeline.queue import ACTIVE_STATUSES, NOVEL_KIND, QueueLimitError
 from app.pipeline.service import ReadingStudioService
 from app.security.uploads import check_magic, validate_extension
+from app.storage.artifacts import GateBusy
 
 from .dependencies import get_service
 from .novel_library import (
@@ -303,23 +303,20 @@ async def import_novel(
         # 原样留一份在 uploads/<sha256>/ 作为上传凭证，再把文件登记进书库（按 sha256 去重）。
         archive = uploads / digest.hexdigest() / f"source{extension}"
         archive.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(temporary, archive)
-        book = register_book(
-            service,
-            digest=digest.hexdigest(),
-            filename=Path(source.filename or archive.name).name,
-            extension=extension,
-            payload_path=archive,
-            chapters=0,
-            confident=False,
-            bytes_written=written,
-        )
-        paths = _paths(service, book)
+        if archive.parent.resolve().parent != uploads.resolve():
+            raise HTTPException(status_code=409, detail="上传目录异常，未替换原件")
         try:
-            result = parse_novel(paths["active"] / f"source{extension}")
+            os.link(temporary, archive)
+        except FileExistsError:
+            if archive.is_symlink() or not archive.is_file():
+                raise HTTPException(status_code=409, detail="原件不是普通文件，已停止登记") from None
+            with archive.open("rb") as stream:
+                if file_digest(stream, "sha256").hexdigest() != digest.hexdigest():
+                    raise HTTPException(status_code=409, detail="已有来源文件与上传内容不符，已保留原件") from None
+        try:
+            result = parse_novel(archive)
         except ChapterDetectionError as exc:
             result = exc.result
-        write_detection_report(result, paths["report"])
         entry = register_book(
             service,
             digest=digest.hexdigest(),
@@ -330,6 +327,9 @@ async def import_novel(
             confident=result.confident,
             bytes_written=written,
         )
+        write_json(_paths(service, entry)["report"], result.report_dict())
+    except (ValueError, GateBusy) as exc:
+        raise HTTPException(status_code=409, detail="无法核对书籍来源或索引正忙，已保留原件，请检查后重试") from exc
     finally:
         await source.close()
         temporary.unlink(missing_ok=True)

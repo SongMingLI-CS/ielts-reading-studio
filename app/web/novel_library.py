@@ -18,11 +18,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -30,6 +32,8 @@ from pathlib import Path
 from typing import Any
 
 from app.pipeline.service import ReadingStudioService
+from app.storage.artifacts import ArtifactStore
+from app.storage.snapshot import snapshot_database
 
 INDEX_NAME = "books.json"
 LIBRARY_NAME = "library"
@@ -60,10 +64,7 @@ def read_json(path: Path, default: Any = None) -> Any:
 
 
 def write_json(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, path)
+    ArtifactStore(path.parent).write_json(path.name, payload)
 
 
 def input_root(service: ReadingStudioService) -> Path:
@@ -111,6 +112,19 @@ def read_index(service: ReadingStudioService) -> dict[str, Any]:
     return {"active": payload.get("active"), "books": books}
 
 
+def _mutable_index(service: ReadingStudioService) -> dict[str, Any]:
+    path = index_path(service)
+    if path.is_symlink():
+        raise ValueError("书库索引路径异常，已停止写入")
+    if not path.exists():
+        return {"active": None, "books": {}}
+    payload = read_json(path)
+    if (not isinstance(payload, dict) or not isinstance(payload.get("books"), dict)
+            or any(not isinstance(v, dict) for v in payload["books"].values())):
+        raise ValueError("书库索引无法核验，已保留原文件，请先从备份恢复索引")
+    return payload
+
+
 def write_index(service: ReadingStudioService, payload: dict[str, Any]) -> None:
     write_json(index_path(service), payload)
 
@@ -124,11 +138,12 @@ def active_book_id(service: ReadingStudioService) -> str | None:
 
 
 def set_active_book(service: ReadingStudioService, book_id: str) -> None:
-    payload = read_index(service)
-    if book_id not in payload["books"]:
-        raise KeyError(book_id)
-    payload["active"] = book_id
-    write_index(service, payload)
+    with service.store.resource_gate("novel", "library"):
+        payload = _mutable_index(service)
+        if book_id not in payload["books"]:
+            raise KeyError(book_id)
+        payload["active"] = book_id
+        write_index(service, payload)
 
 
 def generated_chapters(service: ReadingStudioService, book_id: str) -> int:
@@ -230,6 +245,22 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def _digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _copy_new(source: Path, destination: Path, digest: str | None = None) -> None:
+    """Publish a complete copy without ever replacing an existing file."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".copy-") as directory:
+        staged = Path(directory) / "copy"
+        shutil.copyfile(source, staged)
+        if digest and _digest(staged) != digest:
+            raise ValueError("来源内容已变化，请核对原文后重试")
+        os.link(staged, destination)
+
+
 def register_book(
     service: ReadingStudioService,
     *,
@@ -243,35 +274,52 @@ def register_book(
 ) -> dict[str, Any]:
     """把一份源文件登记进书库（按 sha256 去重），并把它设为当前生成目标。"""
 
+    if not re.fullmatch(r"[0-9a-f]{64}", digest) or extension not in {".txt", ".docx", ".epub"}:
+        raise ValueError("书籍来源标识或格式无效")
+    if not payload_path.is_file() or payload_path.is_symlink() or payload_path.stat().st_size != bytes_written:
+        raise ValueError("来源文件不可用或长度不符")
     book_id = digest[:12]
-    index = read_index(service)
-    target = library_root(service) / book_id / f"{SOURCE_STEM}{extension}"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if not target.exists():
-        shutil.copyfile(payload_path, target)
-    entry = dict(index["books"].get(book_id) or {})
-    entry.update(
-        {
-            "id": book_id,
-            "sha256": digest,
-            "filename": Path(filename).name,
-            "extension": extension,
-            "bytes": bytes_written,
-            "imported_at": entry.get("imported_at") or _now(),
-            "updated_at": _now(),
-            "chapters": chapters,
-            "confident": confident,
-        }
-    )
-    if not entry.get("name"):
-        # epub/docx 的 dc:title 比文件名可靠；旧布局里没记下原名的上传只剩 source.<ext>，
-        # 这种情况会落到 "source"，需要时可直接改 books.json 里的 name。
-        entry["name"] = source_title(target) or Path(filename).stem or book_id
-    index["books"][book_id] = entry
-    index["active"] = book_id
-    write_index(service, index)
-    write_json(book_paths(service, book_id, extension).meta, entry)
-    return entry
+    with service.store.resource_gate("novel", "library"):
+        index = _mutable_index(service)
+        entry = dict(index["books"].get(book_id) or {})
+        if entry and (entry.get("sha256") != digest or entry.get("extension") != extension):
+            raise ValueError("同一书号的完整摘要或文件类型不符，已保留原书")
+        book = book_paths(service, book_id, extension)
+        target = book.source
+        if (target.parent.resolve() != library_root(service).resolve() / book_id
+                or target.is_symlink() or book.meta.is_symlink()):
+            raise ValueError("书籍存放位置异常，未改动原件")
+        if book.meta.exists():
+            previous = read_json(book.meta)
+            if not isinstance(previous, dict) or previous.get("sha256") != digest:
+                raise ValueError("书籍元数据与来源不一致，已保留原件")
+        if target.exists():
+            if not target.is_file() or _digest(target) != digest or _digest(payload_path) != digest:
+                raise ValueError("书库源文件与上传内容不一致，已保留原件")
+        else:
+            _copy_new(payload_path, target, digest)
+        entry.update(
+            {
+                "id": book_id,
+                "sha256": digest,
+                "filename": Path(filename).name,
+                "extension": extension,
+                "bytes": bytes_written,
+                "imported_at": entry.get("imported_at") or _now(),
+                "updated_at": _now(),
+                "chapters": chapters,
+                "confident": confident,
+            }
+        )
+        if not entry.get("name"):
+            # epub/docx 的 dc:title 比文件名可靠；旧布局里没记下原名的上传只剩 source.<ext>，
+            # 这种情况会落到 "source"，需要时可直接改 books.json 里的 name。
+            entry["name"] = source_title(target) or Path(filename).stem or book_id
+        index["books"][book_id] = entry
+        index["active"] = book_id
+        write_json(book_paths(service, book_id, extension).meta, entry)
+        write_index(service, index)
+        return entry
 
 
 def resolve_book(
@@ -342,10 +390,12 @@ def _legacy_uploads(service: ReadingStudioService) -> list[tuple[str, Path]]:
     if not root.is_dir():
         return found
     for directory in sorted(root.iterdir()):
-        if not directory.is_dir() or len(directory.name) != 64:
+        if (not directory.is_dir() or directory.is_symlink() or directory.is_junction()
+                or not re.fullmatch(r"[a-f0-9]{64}", directory.name)):
             continue
         source = next(
-            (path for path in directory.glob(f"{SOURCE_STEM}.*") if path.is_file()), None
+            (path for path in directory.glob(f"{SOURCE_STEM}.*") if path.is_file()
+             and not path.is_symlink() and path.suffix.lower() in {".txt", ".docx", ".epub"}), None
         )
         if source is not None:
             found.append((directory.name, source))
@@ -353,6 +403,14 @@ def _legacy_uploads(service: ReadingStudioService) -> list[tuple[str, Path]]:
 
 
 def migrate_legacy(service: ReadingStudioService) -> dict[str, Any] | None:
+    """Recheck the index under one migration lock after simultaneous first visits."""
+    if read_index(service)["books"]:
+        return None
+    with service.store.resource_gate("novel", "migration"):
+        return _migrate_locked(service)
+
+
+def _migrate_locked(service: ReadingStudioService) -> dict[str, Any] | None:
     """把旧布局（一个共享输出目录 + uploads/）搬进书库；已有书就什么都不做。
 
     归属规则：旧 ``index_entries.json`` 里的章节标题与哪本候选书的章节标题匹配得最多，
@@ -363,11 +421,14 @@ def migrate_legacy(service: ReadingStudioService) -> dict[str, Any] | None:
     from ielts_novel.processors.chapter_parser import (
         ChapterDetectionError,
         parse_novel,
-        write_detection_report,
     )
 
-    if read_index(service)["books"]:
-        return None
+    if index_path(service).exists() or index_path(service).is_symlink():
+        try:
+            if _mutable_index(service)["books"]:
+                return None
+        except ValueError:
+            return {"books": [], "notes": ["书库索引无法核验，已保留原件并停止迁移"]}
 
     legacy_output = output_root(service)
     uploads = _legacy_uploads(service)
@@ -392,7 +453,9 @@ def migrate_legacy(service: ReadingStudioService) -> dict[str, Any] | None:
         ]
         if all(digest != existing for existing, _, _ in candidates):
             source_path = legacy_active_input or Path(str(legacy_source.get("path") or ""))
-            if source_path.is_file():
+            if (source_path.is_file() and not source_path.is_symlink()
+                    and source_path.resolve().is_relative_to(input_root(service).resolve())
+                    and source_path.suffix.lower() in {".txt", ".docx", ".epub"}):
                 candidates.append((digest, recorded_name, source_path))
 
     if not candidates and not (legacy_output / "index_entries.json").is_file():
@@ -407,6 +470,9 @@ def migrate_legacy(service: ReadingStudioService) -> dict[str, Any] | None:
     parsed: dict[str, list[str]] = {}
     for digest, recorded_name, source_path in candidates:
         try:
+            if _digest(source_path) != digest:
+                summary["notes"].append("旧上传内容与记录的摘要不同，已跳过并保留原件")
+                continue
             result = parse_novel(source_path)
         except ChapterDetectionError as exc:  # 边界不可信也要登记，页面会提示
             result = exc.result
@@ -415,18 +481,22 @@ def migrate_legacy(service: ReadingStudioService) -> dict[str, Any] | None:
                 f"{source_path.name} 解析失败，已跳过：{exc.__class__.__name__}: {exc}"
             )
             continue
-        entry = register_book(
-            service,
-            digest=digest,
-            filename=recorded_name or source_path.name,
-            extension=source_path.suffix.lower(),
-            payload_path=source_path,
-            chapters=len(result.chapters),
-            confident=result.confident,
-            bytes_written=source_path.stat().st_size,
-        )
+        try:
+            entry = register_book(
+                service,
+                digest=digest,
+                filename=recorded_name or source_path.name,
+                extension=source_path.suffix.lower(),
+                payload_path=source_path,
+                chapters=len(result.chapters),
+                confident=result.confident,
+                bytes_written=source_path.stat().st_size,
+            )
+        except (ValueError, OSError):
+            summary["notes"].append("旧书来源或目标文件无法核对，已保留原件并跳过")
+            continue
         paths = book_paths(service, entry["id"], entry["extension"])
-        write_detection_report(result, paths.report)
+        write_json(paths.report, result.report_dict())
         parsed[entry["id"]] = [chapter.chapter_title for chapter in result.chapters]
         summary["books"].append(
             {"id": entry["id"], "name": entry["name"], "chapters": entry["chapters"]}
@@ -443,28 +513,36 @@ def migrate_legacy(service: ReadingStudioService) -> dict[str, Any] | None:
             summary["notes"].append(
                 f"旧成品（{len(wanted)} 章）与现有书都匹配不上，保留在 {legacy_output} 未归属"
             )
+        elif list(scores.values()).count(scores[best_id]) > 1:
+            summary["notes"].append("章节标题同时匹配多本书，旧成品保留在原处，请人工核对")
+        elif any((books_root(service) / best_id / name).exists()
+                 or (books_root(service) / best_id / name).is_symlink()
+                 for name in (*LEGACY_ARTIFACTS, LEGACY_USAGE)):
+            summary["notes"].append("目标书已有成品，已保留双方文件并停止自动归属")
         else:
             target_root = book_paths(service, best_id, _extension_of(book_entry(service, best_id))).output
             copied: list[str] = []
             for name in LEGACY_ARTIFACTS:
                 origin = legacy_output / name
-                if not origin.exists():
+                if not origin.exists() or origin.is_symlink() or origin.is_junction():
                     continue
                 destination = target_root / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 if origin.is_dir():
                     for item in origin.rglob("*"):
-                        if item.is_file():
-                            relative = item.relative_to(origin)
-                            (destination / relative).parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(item, destination / relative)
+                        if (item.is_file() and not item.is_symlink()
+                                and item.resolve().is_relative_to(origin.resolve())):
+                            _copy_new(item, destination / item.relative_to(origin))
+                elif name == "state.sqlite3":
+                    snapshot_database(origin, destination)
                 else:
-                    shutil.copy2(origin, destination)
+                    _copy_new(origin, destination)
                 copied.append(name)
-            if (legacy_output / LEGACY_USAGE).is_file():
+            if ((legacy_output / LEGACY_USAGE).is_file() and not (legacy_output / LEGACY_USAGE).is_symlink()
+                    and (legacy_output / LEGACY_USAGE).resolve().is_relative_to(legacy_output.resolve())):
                 destination = target_root / LEGACY_USAGE
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(legacy_output / LEGACY_USAGE, destination)
+                _copy_new(legacy_output / LEGACY_USAGE, destination)
                 copied.append(LEGACY_USAGE.as_posix())
             summary["attributed_to"] = {
                 "id": best_id,
@@ -478,7 +556,8 @@ def migrate_legacy(service: ReadingStudioService) -> dict[str, Any] | None:
 
     if legacy_source and legacy_source.get("sha256"):
         digest = str(legacy_source["sha256"])[:12]
-        if book_entry(service, digest):
+        entry = book_entry(service, digest)
+        if entry and entry.get("sha256") == legacy_source["sha256"]:
             set_active_book(service, digest)
 
     write_json(legacy_output / "migration_log.json", summary)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 
 from app.security.uploads import check_magic, normalize_extension, safe_display_name
@@ -107,12 +108,11 @@ def test_export_download_refuses_a_symlink_escape(client, web_service, tmp_path)
 def test_novel_file_endpoint_refuses_traversal(client, web_service):
     from app.web import novel_library as library
 
-    digest = "ab" * 32
     source = web_service.config.base_dir / "book.txt"
     source.write_text("第一章 起程\n" + "内容。" * 200, encoding="utf-8")
     entry = library.register_book(
         web_service,
-        digest=digest,
+        digest=hashlib.sha256(source.read_bytes()).hexdigest(),
         filename="book.txt",
         extension=".txt",
         payload_path=source,

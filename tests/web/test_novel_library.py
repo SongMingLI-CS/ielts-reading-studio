@@ -227,3 +227,92 @@ def test_migration_skips_a_source_it_cannot_parse(web_service, monkeypatch):
     assert any("解析失败" in note for note in summary["notes"])
     assert library.read_index(web_service)["books"] == {}
 
+
+
+def test_register_refuses_to_replace_an_unreadable_index(web_service):
+    import pytest
+
+    name = library.index_path(web_service)
+    name.parent.mkdir(parents=True, exist_ok=True)
+    name.write_bytes(b"{broken")
+    with pytest.raises(ValueError):
+        _register(web_service, b"new document")
+    assert name.read_bytes() == b"{broken"
+
+
+def test_book_prefix_or_original_mismatch_preserves_both_copies(web_service):
+    import pytest
+
+    body = "第一章 起程\n测试正文".encode()
+    first = _register(web_service, body)
+    target = library.book_paths(web_service, first["id"], ".txt").source
+    index = library.read_index(web_service)
+    old = library.index_path(web_service).read_bytes()
+    target.write_bytes(b"different original")
+    with pytest.raises(ValueError):
+        _register(web_service, body)
+    assert target.read_bytes() == b"different original"
+    assert library.index_path(web_service).read_bytes() == old
+    target.write_bytes(body)
+    index["books"][first["id"]]["sha256"] = first["id"] + "f" * 52
+    library.write_index(web_service, index)
+    with pytest.raises(ValueError):
+        _register(web_service, body)
+    assert library.read_index(web_service) == index
+
+
+def test_registering_independent_books_concurrently_keeps_all_entries(web_service):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    start = Barrier(6)
+
+    def submit(number):
+        start.wait(timeout=5)
+        return _register(web_service, f"第一章 起程\n测试正文 {number}".encode(), f"{number}.txt")
+
+    with ThreadPoolExecutor(6) as pool:
+        books = list(pool.map(submit, range(6)))
+    index = library.read_index(web_service)
+    assert set(index["books"]) == {entry["id"] for entry in books}
+    assert index["active"] in index["books"]
+    for book in books:
+        paths = library.book_paths(web_service, book["id"], ".txt")
+        assert hashlib.sha256(paths.source.read_bytes()).hexdigest() == book["sha256"]
+        assert json.loads(paths.meta.read_text("utf8")) == book
+
+
+def test_ambiguous_legacy_titles_do_not_assign_ownership(web_service):
+    legacy = library.output_root(web_service)
+    (legacy / "html").mkdir(parents=True)
+    (legacy / "html" / "one.html").write_text("shared", encoding="utf8")
+    (legacy / "index_entries.json").write_text(json.dumps([[1, "第一章 起程"]]), encoding="utf8")
+    for word in ("甲", "乙"):
+        body = ("第一章 起程\n" + word * 500 + "\n第二章 后续\n" + word * 420).encode()
+        folder = library.input_root(web_service) / "uploads" / hashlib.sha256(body).hexdigest()
+        folder.mkdir(parents=True)
+        (folder / "source.txt").write_bytes(body)
+    summary = library.migrate_legacy(web_service)
+    assert len(summary["books"]) == 2
+    assert not summary.get("attributed_to")
+    assert (legacy / "html" / "one.html").is_file()
+    assert not list(library.books_root(web_service).glob("*/html/one.html"))
+
+
+def test_legacy_migration_never_overwrites_a_preexisting_book_file(web_service):
+    legacy = library.output_root(web_service)
+    (legacy / "html").mkdir(parents=True)
+    (legacy / "html" / "one.html").write_text("old", encoding="utf8")
+    (legacy / "index_entries.json").write_text(json.dumps([[1, "第一章 起程"]]), encoding="utf8")
+    body = ("第一章 起程\n" + "甲" * 400 + "\n第二章 深夜\n" + "乙" * 400).encode()
+    digest = hashlib.sha256(body).hexdigest()
+    folder = library.input_root(web_service) / "uploads" / digest
+    folder.mkdir(parents=True)
+    (folder / "source.txt").write_bytes(body)
+    current = library.books_root(web_service) / digest[:12] / "html" / "one.html"
+    current.parent.mkdir(parents=True)
+    current.write_text("new", encoding="utf8")
+    summary = library.migrate_legacy(web_service)
+    assert not summary.get("attributed_to")
+    assert current.read_text("utf8") == "new"
+    assert (legacy / "html" / "one.html").read_text("utf8") == "old"
