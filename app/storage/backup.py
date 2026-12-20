@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -28,8 +29,8 @@ READ_BLOCK = 1024 * 1024
 
 
 def _reserved(part: str) -> bool:
-    if hasattr(os.path, "isreserved"):
-        return os.path.isreserved(part)
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(part)
     return PureWindowsPath(part).is_reserved()
 
 
@@ -112,6 +113,114 @@ def _sqlite_check(path: Path, primary: bool) -> None:
                 raise ValueError("主库缺少学习工作室的核心表")
 
 
+class UnsettledJobsError(ValueError):
+    """An archived queue must not replay work on a new installation."""
+
+
+def _unsettled(path: Path) -> int:
+    uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        return db.execute(
+            "SELECT count(*) FROM jobs WHERE status IN ('queued','running','paused','blocked')"
+        ).fetchone()[0]
+
+
+def excluded_diagnostic(relative: str) -> bool:
+    parts = relative.casefold().split("/")
+    return "raw_responses" in parts[:-1] or (
+        "context-novel" in parts[:-1] and parts[-1].startswith("runtime-")
+        and parts[-1].endswith((".yaml", ".yml"))
+    )
+
+
+def _owned_manifests(stage: Path, rows: dict) -> dict[str, list[tuple[Path, dict]]]:
+    owners: dict[str, list[tuple[Path, dict]]] = {}
+    for name in rows:
+        parts = name.split("/")
+        if len(parts) != 3 or parts[0] != "output" or parts[-1] != "manifest.json":
+            continue
+        try:
+            data = json.loads((stage / name).read_bytes())
+        except (ValueError, RecursionError):
+            continue
+        corpus = data.get("corpus") if isinstance(data, dict) else None
+        cid = corpus.get("id") if isinstance(corpus, dict) else None
+        if not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", cid):
+            continue
+        if parts[1] == "corpus-" + cid or parts[1].endswith("-" + cid[:8]):
+            owners.setdefault(cid, []).append((stage / name, data))
+    return owners
+
+
+def _rebind_sources(db: sqlite3.Connection, stage: Path, target: Path, rows: dict) -> tuple[int, int]:
+    from app.storage.repositories import SYSTEM_CORPUS_ID
+
+    owners = _owned_manifests(stage, rows)
+    bound = manual = 0
+    for cid, source_path, digest, payload in db.execute(
+        "SELECT id,source_path,source_hash,payload FROM corpora WHERE id<>?", (SYSTEM_CORPUS_ID,)
+    ).fetchall():
+        item = json.loads(payload)
+        if (not isinstance(item, dict) or item.get("id") != cid or item.get("source_hash") != digest
+                or not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", cid)
+                or not isinstance(source_path, str) or item.get("source_path") != source_path):
+            raise ValueError("备份中的材料身份或路径与索引不一致，请人工核对原库")
+        relative = f"input/{cid}/{PureWindowsPath(source_path).name}"
+        if relative not in rows:
+            manual += 1
+            continue
+        if rows[relative]["sha256"] != digest:
+            raise ValueError("归档原文与材料登记摘要不符，请核对来源后重新备份")
+        canonical = f"output/corpus-{cid}/manifest.json"
+        matches = [
+            (path, doc) for path, doc in owners.get(cid, ())
+            if doc["corpus"].get("source_hash") == digest
+            and (canonical not in rows or path == stage / canonical)
+            and isinstance(doc.get("units"), list)
+            and all(isinstance(u, dict) and u.get("corpus_id") == cid for u in doc["units"])
+        ]
+        if len(matches) > 1 or (canonical in rows and not matches):
+            raise ValueError("材料清单归属不明确，请人工核对原库")
+        new_path = str(target / relative)
+        item["source_path"] = new_path
+        db.execute("UPDATE corpora SET source_path=?,payload=? WHERE id=?",
+                   (new_path, json.dumps(item, ensure_ascii=False), cid))
+        if matches:
+            path, doc = matches[0]
+            doc["corpus"]["source_path"] = new_path
+            path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf8")
+        bound += 1
+    return bound, manual
+
+
+def prepare_workspace_snapshot(
+    copy: Path, *, restore: tuple[Path, dict] | None = None,
+) -> tuple[int, int]:
+    """Operate exclusively on an unpublished, disposable copy of the primary DB."""
+    if _unsettled(copy):
+        raise UnsettledJobsError(
+            "存在未结束任务。请等待完成或在原工作区明确取消后再备份。"
+            "旧包请先离线核对任务、产物与费用，勿直接启动工作进程。"
+        )
+    counts = (0, 0)
+    with closing(sqlite3.connect(copy)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA journal_mode=DELETE")
+        db.execute("PRAGMA secure_delete=ON")
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in ("worker_signals", "web_sessions", "rate_limit_hits"):
+            if table in tables:
+                db.execute(f"DELETE FROM {table}")
+        if restore is not None:
+            target, rows = restore
+            counts = _rebind_sources(db, copy.parent, target, rows)
+        db.commit()
+        db.execute("VACUUM")
+    _sqlite_check(copy, True)
+    return counts
+
+
 def _copy_verified(archive: zipfile.ZipFile, row: dict, path: Path | None) -> None:
     checksum = hashlib.sha256()
     size = 0
@@ -156,18 +265,30 @@ def verify_backup(source: Path, restore_to: Path | None = None) -> dict:
             needed = total if restore_to else max(rows[name]["bytes"] for name in db_names)
             if shutil.disk_usage(stage).free < needed:
                 raise ValueError("临时或恢复磁盘空间不足")
+            unsettled = bound = manual = discarded = 0
             for name, row in rows.items():
                 path = stage / name
-                _copy_verified(archive, row, path if restore_to or name in db_names else None)
+                diagnostic = excluded_diagnostic(name)
+                materialize = (restore_to is not None and not diagnostic) or name in db_names
+                _copy_verified(archive, row, path if materialize else None)
+                if diagnostic:
+                    discarded += 1
                 if name in db_names:
                     _sqlite_check(path, name == PRIMARY)
-                    if restore_to is None:
+                    if name == PRIMARY:
+                        unsettled = _unsettled(path)
+                    if restore_to is None or diagnostic:
                         path.unlink()
             if restore_to is not None:
+                target = restore_to.parent.resolve(strict=True) / restore_to.name
+                bound, manual = prepare_workspace_snapshot(stage / PRIMARY, restore=(target, rows))
                 if restore_to.exists() or restore_to.is_symlink():
                     raise ValueError("恢复目标已被占用，未覆盖现有目录")
                 stage.rename(restore_to)
-            return {"databases": len(db_names), "files": len(rows) - len(db_names), "bytes": total}
+            return {
+                "databases": len(db_names), "files": len(rows) - len(db_names), "bytes": total,
+                "unsettled": unsettled, "bound": bound, "manual": manual, "diagnostics": discarded,
+            }
     except (OSError, TypeError, zipfile.BadZipFile, sqlite3.Error, EOFError, UnicodeError, zlib.error,
             json.JSONDecodeError, NotImplementedError, RecursionError) as exc:
         raise ValueError("备份无法读取或校验失败，请检查文件、磁盘空间及访问权限") from exc

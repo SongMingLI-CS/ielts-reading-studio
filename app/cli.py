@@ -213,8 +213,13 @@ def verify_backup_command(
     """离线核验清单、附件及 SQLite 快照，可选还原到新目录。"""
     stats = _guard(lambda: verify_backup(archive, restore_to))
     typer.echo(f"校验通过。数据库 {stats['databases']} 个，附件 {stats['files']} 个，合计 {stats['bytes']} 字节。")
+    if stats["unsettled"]:
+        typer.echo(f"含 {stats['unsettled']} 个未结束任务。请人工核对任务与费用，禁止直接恢复并启动工作进程。")
     if restore_to is not None:
         typer.echo("已还原到指定的新目录，运行中的服务与数据路径保持不变。")
+        typer.echo(f"原文已重绑 {stats['bound']} 份，需人工核对 {stats['manual']} 份。"
+                   "外部来源请在材料库重新绑定。移动目录后请重新核对。")
+        typer.echo(f"已清除会话、限流与工作进程心跳，已跳过诊断文件 {stats['diagnostics']} 个。请重新登录。")
 
 
 @app.command()

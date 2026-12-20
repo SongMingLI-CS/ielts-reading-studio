@@ -9,7 +9,7 @@
 <header class="preview-head">
   <p class="eyebrow">Backup</p>
   <h1>备份与恢复</h1>
-  <p class="lead">下载包含学习记录、生成内容与来源材料的 ZIP 备份，方便迁移和恢复。每个数据库单独生成一致性快照。要保持各库和文件相互对应，请先停止写入和后台任务。排除隐藏文件、常见密钥配置、临时文件和运行日志。原文与模型产物可能含隐私信息，请妥善保护备份。</p>
+  <p class="lead">下载包含学习记录、生成内容与来源材料的 ZIP 备份，方便迁移和恢复。每个数据库单独生成一致性快照。要保持各库和文件相互对应，请先停止写入和后台任务。排除会话、限流计数、心跳、隐藏文件、常见密钥配置、临时运行配置、原始响应目录与日志。原文与模型产物可能含隐私信息，请妥善保护备份。</p>
 </header>
 
 <dl class="preview-facts">
@@ -25,6 +25,7 @@
   </header>
   <p class="gate-note">包含：<code>state.db</code>（一致性快照）、<code>output/</code>（清单、Package、阶段结果、报告、导出）、<code>input/</code>（导入时保存的源文件副本），以及一份说明文件。</p>
   <p class="inline-note plain">请将备份放在受保护的位置。恢复前停止网页和全部工作进程，保留现有数据，在可信环境运行 <code>python -m app.cli verify-backup 文件.zip --restore-to 新目录</code>，核验全部库和附件并还原到尚不存在的目录。只想校验时可省略 <code>--restore-to 新目录</code>。通过后，按下方配置路径还原唯一主库 <code>state.db</code>、输入和输出。不要混入旧 WAL 文件。检查课程记录和分书产物后再恢复写入。</p>
+  <p class="inline-note plain">若有排队、运行、暂停或阻塞的任务，请等待完成或确认取消后再下载。恢复后需要重新登录。受管原文会按摘要绑定至新目录，外部来源请在材料库核对并重新绑定。</p>
   <div class="danger-actions">
     <a class="button" href="/backup/download">下载备份 zip</a>
     <a class="button ghost" href="/corpora">返回材料库</a>

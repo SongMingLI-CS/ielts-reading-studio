@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from starlette.requests import Request
@@ -22,7 +22,10 @@ from app.storage.backup import (
     MAX_MANIFEST,
     READ_BLOCK,
     README,
+    UnsettledJobsError,
     check_member_name,
+    excluded_diagnostic,
+    prepare_workspace_snapshot,
 )
 from app.storage.snapshot import snapshot_database
 
@@ -124,6 +127,9 @@ def backup_download(
             zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive,
         ):
             _write_archive(facts, archive, Path(tmp), now)
+    except UnsettledJobsError as exc:
+        archive_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except BaseException:
         archive_path.unlink(missing_ok=True)
         raise
@@ -143,7 +149,7 @@ def _archive_sources(root: Path):
         current = Path(folder)
         directories[:] = sorted(
             d for d in directories
-            if not d.startswith(".") and d.casefold() not in {"logs", "__pycache__", "node_modules"}
+            if not d.startswith(".") and d.casefold() not in {"logs", "__pycache__", "node_modules", "raw_responses"}
             and not (current / d).is_symlink() and not (current / d).is_junction()
         )
         for filename in sorted(filenames):
@@ -160,7 +166,9 @@ def _archive_sources(root: Path):
                 continue
             if ".tmp." in name or ".log." in name:
                 continue
-            yield child, child.relative_to(root).as_posix()
+            relative = child.relative_to(root).as_posix()
+            if not excluded_diagnostic(relative):
+                yield child, relative
 
 
 def _scan_failed(error: OSError) -> None:
@@ -196,6 +204,8 @@ def _write_archive(facts, archive, temporary, now):
         _snapshot_database(path, target)
         if not target.exists():
             raise FileNotFoundError("备份期间数据库不可用，未生成备份包")
+        if arcname == "state.db":
+            prepare_workspace_snapshot(target)
         add_file(target, arcname, databases)
         target.unlink()
 
@@ -222,5 +232,7 @@ def _write_archive(facts, archive, temporary, now):
         "本命令只在新目录还原核验过的文件，不切换运行中的服务。不要从未知来源恢复。\n"
         "停止网页和所有工作进程，保留原目录副本。把 state.db 映射至 database_path，"
         "将 input/、output/ 映射至对应目录。不要混入旧 WAL 或 SHM。核对记录与原文再启用。\n"
+        "本包排除会话、限流状态、工作进程心跳、原始响应目录及小说临时运行配置。请重新登录。\n"
+        "恢复会按摘要重绑受管原文。外部来源仍需人工核对，移动恢复目录后请重新绑定。\n"
         "本包包含源文件、学习历史及模型产物，请按敏感资料保管。请另行保留配置和运行日志。\n"
     ))
