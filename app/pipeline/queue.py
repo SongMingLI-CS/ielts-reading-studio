@@ -206,9 +206,10 @@ class JobQueue:
                 path = (payload or {}).get("status_path")
                 if not path:
                     raise ValueError("Exclusive jobs must identify their status output")
+                same_target = (jobs.c.corpus_id == corpus_id if kind == SAMPLE_KIND
+                               else func.json_extract(jobs.c.payload, "$.status_path") == path)
                 current = connection.scalar(select(jobs.c.id).where(
-                    jobs.c.kind == kind, jobs.c.status.in_(ACTIVE_STATUSES),
-                    func.json_extract(jobs.c.payload, "$.status_path") == path,
+                    jobs.c.kind == kind, jobs.c.status.in_(ACTIVE_STATUSES), same_target,
                 ).limit(1))
                 if current:
                     raise QueueLimitError("该材料已有任务，请待其结束或取消后重试")
@@ -221,6 +222,15 @@ class JobQueue:
             connection.execute(insert(jobs).values(**values))
             row = connection.execute(select(jobs).where(jobs.c.id == identifier)).mappings().one()
             return _to_job(row)
+
+    def latest_sample(self, corpus_id: str) -> QueueJob | None:
+        """Sample ownership survives moving the output root or changing filenames."""
+        with self.database.engine.connect() as connection:
+            row = connection.execute(select(jobs).where(
+                jobs.c.kind == SAMPLE_KIND, jobs.c.corpus_id == corpus_id,
+            ).order_by(jobs.c.status.in_(ACTIVE_STATUSES).desc(), jobs.c.created_at.desc(),
+                       literal_column("rowid").desc()).limit(1)).mappings().first()
+        return _to_job(row) if row else None
 
     def latest_for_output(self, kind: str, path: str) -> QueueJob | None:
         """Prefer a live reservation. SQLite rowid breaks ties in second precision dates."""

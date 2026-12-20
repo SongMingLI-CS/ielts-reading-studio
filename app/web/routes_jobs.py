@@ -12,7 +12,7 @@ from starlette.requests import Request
 from app.cli import parse_range
 from app.models import Difficulty, QuestionType, UnitStatus
 from app.pipeline.novel_runner import failure_hint, failure_label
-from app.pipeline.queue import ACTIVE_STATUSES, SAMPLE_KIND, QueueLimitError
+from app.pipeline.queue import ACTIVE_STATUSES, QueueLimitError
 from app.pipeline.service import ReadingStudioService
 from app.pipeline.tasks import queue_sample, queue_status_for, sample_status_path
 from app.planning.units import DEFAULT_QUESTION_TYPES, default_question_types
@@ -54,14 +54,18 @@ def _ordinal_span(ordinals: list[int]) -> str:
 
 def _sample_status(service: ReadingStudioService, corpus_id: str) -> dict[str, Any] | None:
     path = sample_status_path(service, corpus_id)
-    job = service.queue.latest_for_output(SAMPLE_KIND, str(path))
+    job = service.queue.latest_sample(corpus_id)
+    if job is None:
+        return None
+    if not path.is_file():
+        path = path.with_name(f"sample-{corpus_id[:8]}.json")
     try:
         result = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         result = None
     if not isinstance(result, dict):
         result = None
-    if job and (job.status in ACTIVE_STATUSES or not result or result.get("job_id") != job.id
+    if (job.status in ACTIVE_STATUSES or not result or result.get("job_id") != job.id
                 or job.status == "cancelled" or result.get("status") in {"running", "queued"}):
         return {"job_id": job.id, "status": job.status, "difficulty": job.payload.get("difficulty"),
                 "question_types": job.payload.get("question_types", [])}

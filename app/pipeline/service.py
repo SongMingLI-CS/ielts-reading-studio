@@ -180,6 +180,10 @@ class ReadingStudioService:
         corpus_id: str,
         edits: list[BoundaryEdit],
     ):
+        with self.store.resource_gate("corpus", corpus_id):
+            return self._edit_boundaries(corpus_id, edits)
+
+    def _edit_boundaries(self, corpus_id: str, edits: list[BoundaryEdit]):
         corpus = self.repository.get_corpus(corpus_id)
         if corpus is None:
             raise KeyError(f"Unknown corpus: {corpus_id}")
@@ -213,8 +217,8 @@ class ReadingStudioService:
             diagnostics=previous.diagnostics if previous else [],
             candidate_chapters=[],
         )
+        relative = self.importer.writable_manifest(changed_corpus)
         self.repository.replace_corpus_index(changed_corpus, changed_chapters, changed_units)
-        relative = self.importer.manifest_relative_path(changed_corpus)
         self.store.write_json(relative, manifest)
         self.store.write_json(
             relative.parent / "boundary-overrides.json",
@@ -284,6 +288,10 @@ class ReadingStudioService:
 
     def delete_corpus(self, corpus_id: str) -> dict[str, Any]:
         """Delete a corpus, its rows and its artifacts. Callers confirm first."""
+        with self.store.resource_gate("corpus", corpus_id):
+            return self._delete_locked(corpus_id)
+
+    def _delete_locked(self, corpus_id: str) -> dict[str, Any]:
         impact = self.corpus_deletion_impact(corpus_id)
         if impact["running"] or impact["active_jobs"]:
             raise PermissionError(
@@ -316,11 +324,9 @@ class ReadingStudioService:
 
     def _corpus_artifact_paths(self, corpus: Corpus, unit_ids: set[str]) -> list[Path]:
         manifest = self.importer.locate_manifest(corpus)
-        if manifest is None:
-            manifest_dir = self.importer.manifest_path(corpus)
-        else:
-            manifest_dir = manifest
-        paths: list[Path] = [manifest_dir.parent, self.config.input_dir / corpus.id]
+        paths: list[Path] = [self.config.input_dir / corpus.id]
+        if manifest is not None:
+            paths.append(manifest.parent)
         for unit_id in sorted(unit_ids):
             paths.extend(
                 [

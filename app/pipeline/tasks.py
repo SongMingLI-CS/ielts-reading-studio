@@ -24,7 +24,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, avoids an import cycle
 def sample_status_path(service: ReadingStudioService, corpus_id: str) -> Path:
     """Where the configure page reads the latest sample outcome from."""
 
-    return service.store.root / "reports" / f"sample-{corpus_id[:8]}.json"
+    return service.store.root / "reports" / f"sample-{corpus_id}.json"
 
 
 def _write_status(path: Path, payload: dict[str, Any]) -> None:

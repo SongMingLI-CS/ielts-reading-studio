@@ -632,8 +632,10 @@ class Repository:
         corpus: Corpus,
         chapters: Sequence[SourceChapter],
         units: Sequence[GenerationUnit],
+        *,
+        create: bool = False,
     ) -> None:
-        """Atomically replace a not-yet-started corpus index after boundary edits."""
+        """Commit a full new index or update a still-editable index atomically."""
         chapter_rows = [
             {
                 "id": chapter.id,
@@ -655,13 +657,38 @@ class Repository:
             for unit in units
         ]
         with checked_write(self.database) as connection:
-            connection.execute(delete(generation_units).where(generation_units.c.corpus_id == corpus.id))
-            connection.execute(delete(source_chapters).where(source_chapters.c.corpus_id == corpus.id))
-            connection.execute(
-                update(corpora)
-                .where(corpora.c.id == corpus.id)
-                .values(chapter_count=corpus.chapter_count, payload=_payload(corpus))
-            )
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            if create:
+                connection.execute(insert(corpora).values(
+                    id=corpus.id, name=corpus.name, source_path=corpus.source_path,
+                    source_hash=corpus.source_hash, format=corpus.format, encoding=corpus.encoding,
+                    chapter_count=corpus.chapter_count, payload=_payload(corpus), created_at=corpus.created_at,
+                ))
+            else:
+                frozen = (
+                    connection.scalar(select(jobs.c.id).where(jobs.c.corpus_id == corpus.id).limit(1))
+                    or connection.scalar(select(corpus_approvals.c.id).where(
+                        corpus_approvals.c.corpus_id == corpus.id
+                    ).limit(1))
+                    or connection.scalar(select(generation_units.c.id).where(
+                        generation_units.c.corpus_id == corpus.id,
+                        generation_units.c.status != UnitStatus.INDEXED.value,
+                    ).limit(1))
+                    or connection.scalar(select(stage_attempts.c.id).join(
+                        generation_units, stage_attempts.c.unit_id == generation_units.c.id
+                    ).where(generation_units.c.corpus_id == corpus.id).limit(1))
+                )
+                if frozen:
+                    raise PermissionError("已有生成任务或历史记录，请刷新后核对章节边界")
+                connection.execute(delete(generation_units).where(generation_units.c.corpus_id == corpus.id))
+                connection.execute(delete(source_chapters).where(source_chapters.c.corpus_id == corpus.id))
+                result = connection.execute(
+                    update(corpora)
+                    .where(corpora.c.id == corpus.id, corpora.c.source_hash == corpus.source_hash)
+                    .values(chapter_count=corpus.chapter_count, payload=_payload(corpus))
+                )
+                if result.rowcount != 1:
+                    raise KeyError("语料已变化或已删除")
             if chapter_rows:
                 connection.execute(insert(source_chapters), chapter_rows)
             if unit_rows:

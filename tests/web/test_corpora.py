@@ -421,3 +421,138 @@ def test_database_delete_failure_keeps_manifest(web_service, sample_txt, monkeyp
         web_service.delete_corpus(corpus.id)
     assert web_service.repository.get_corpus(corpus.id)
     assert path.read_bytes() == before
+
+
+def test_new_manifests_and_sample_reports_use_the_full_corpus_identity(web_service, sample_txt):
+    from app.pipeline.tasks import sample_status_path
+
+    manifest = web_service.import_source(sample_txt)
+    corpus = manifest.corpus
+    assert corpus.id in web_service.importer.manifest_path(corpus).parent.name
+    assert corpus.id in sample_status_path(web_service, corpus.id).name
+
+
+def test_legacy_short_prefix_cannot_redirect_deletion_or_reimport(web_service, sample_txt):
+    first = web_service.import_source(sample_txt)
+    corpus = first.corpus
+    importer = web_service.importer
+    current = importer.manifest_path(corpus)
+    current.unlink()
+    foreign = current.parent.parent / f"other-{corpus.id[:8]}" / "manifest.json"
+    foreign.parent.mkdir()
+    data = first.model_dump(mode="json")
+    data["corpus"]["id"] = corpus.id[:8] + "-0000-0000-0000-000000000000"
+    data["corpus"]["source_hash"] = "1" * 64
+    foreign.write_text(json.dumps(data), encoding="utf8")
+    before = foreign.read_bytes()
+    assert importer.locate_manifest(corpus) is None
+    assert web_service.import_source(sample_txt).corpus.id == corpus.id
+    web_service.delete_corpus(corpus.id)
+    assert foreign.read_bytes() == before
+
+
+def test_verified_legacy_manifest_survives_renaming_and_retains_boundary_notes(
+    web_service, sample_txt, tmp_path
+):
+    manifest = web_service.import_source(sample_txt)
+    corpus = manifest.corpus
+    importer = web_service.importer
+    current = importer.manifest_path(corpus)
+    legacy = current.parent.parent / f"old-{corpus.id[:8]}"
+    current.parent.rename(legacy)
+    (legacy / "boundary-overrides.json").write_text("{}", encoding="utf8")
+    assert importer.load_manifest(corpus).corpus.id == corpus.id
+    new = tmp_path / "a-renamed-copy.txt"
+    new.write_bytes(sample_txt.read_bytes())
+    rebound = web_service.import_source(new)
+    assert rebound.corpus.source_path == str(new)
+    assert [u.id for u in rebound.units] == [u.id for u in manifest.units]
+    path = importer.locate_manifest(rebound.corpus)
+    assert path is not None and (path.parent / "boundary-overrides.json").read_text("utf8") == "{}"
+    assert importer.load_manifest(rebound.corpus).corpus.source_path == str(new)
+
+
+def test_unverified_manifest_is_not_rewritten_or_removed(web_service, sample_txt):
+    import pytest
+
+    corpus = web_service.import_source(sample_txt).corpus
+    importer = web_service.importer
+    path = importer.manifest_path(corpus)
+    value = json.loads(path.read_text("utf8"))
+    value["corpus"]["source_hash"] = "0" * 64
+    path.write_text(json.dumps(value), encoding="utf8")
+    before = path.read_bytes()
+    assert importer.load_manifest(corpus) is None
+    with pytest.raises(ValueError):
+        web_service.import_source(sample_txt)
+    assert path.read_bytes() == before
+    web_service.delete_corpus(corpus.id)
+    assert path.read_bytes() == before
+
+
+def test_two_identical_imports_share_one_index(web_service, sample_txt):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    start = Barrier(3)
+
+    def submit(_):
+        start.wait(timeout=5)
+        return web_service.import_source(sample_txt)
+
+    with ThreadPoolExecutor(3) as pool:
+        copies = list(pool.map(submit, range(3)))
+    assert len({item.corpus.id for item in copies}) == 1
+    assert len(web_service.repository.list_corpora()) == 1
+    assert len(web_service.repository.list_units(copies[0].corpus.id)) == copies[0].unit_count
+
+
+def test_initial_index_rolls_back_when_unit_insert_fails(web_service, sample_txt):
+    import pytest
+    from sqlalchemy import event
+
+    def fail_unit_insert(conn, cursor, statement, parameters, context, executemany):
+        if "insert into generation_units" in statement.lower():
+            raise RuntimeError("synthetic failed write")
+
+    engine = web_service.database.engine
+    event.listen(engine, "before_cursor_execute", fail_unit_insert)
+    try:
+        with pytest.raises(RuntimeError, match="synthetic failed write"):
+            web_service.import_source(sample_txt)
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_unit_insert)
+    assert not web_service.repository.list_corpora()
+    manifest = web_service.import_source(sample_txt)
+    assert web_service.repository.count_source_chapters(manifest.corpus.id) == manifest.chapter_count
+
+
+def test_boundary_replacement_rechecks_jobs_inside_transaction(web_service, sample_txt):
+    import pytest
+
+    manifest = web_service.import_source(sample_txt)
+    corpus = manifest.corpus
+    repository = web_service.repository
+    job = web_service.queue.enqueue(corpus_id=corpus.id)
+    with pytest.raises(PermissionError):
+        repository.replace_corpus_index(corpus, [], [])
+    assert [u.id for u in repository.list_units(corpus.id)] == [u.id for u in manifest.units]
+    assert web_service.queue.get(job.id).status == "queued"
+
+
+def test_verified_legacy_sample_cannot_be_overridden_by_a_foreign_report(web_service, sample_txt):
+    from app.pipeline.queue import SAMPLE_KIND
+    from app.pipeline.tasks import sample_status_path
+    from app.web.routes_jobs import _sample_status
+
+    corpus = web_service.import_source(sample_txt).corpus
+    path = sample_status_path(web_service, corpus.id)
+    legacy = path.with_name(f"sample-{corpus.id[:8]}.json")
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    job = web_service.queue.enqueue(
+        kind=SAMPLE_KIND, corpus_id=corpus.id, status="completed", payload={"status_path": str(legacy)}
+    )
+    legacy.write_text(json.dumps({"status": "failed", "job_id": "another-job"}), encoding="utf8")
+    assert _sample_status(web_service, corpus.id)["status"] == "completed"
+    legacy.write_text(json.dumps({"status": "completed", "job_id": job.id, "unit_id": "mine"}), encoding="utf8")
+    assert _sample_status(web_service, corpus.id)["unit_id"] == "mine"
