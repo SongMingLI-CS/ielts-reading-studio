@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 
 import pytest
+from fastapi import Response
 from fastapi.testclient import TestClient
 
 from app.models import Corpus
+from app.security.sessions import SESSION_COOKIE
 from app.web.app import create_app
 from tests.web.conftest import bootstrap_csrf
 
@@ -199,28 +201,62 @@ def test_every_unsafe_route_requires_a_token(raw_client, method, path):
     assert response.json()["code"].startswith("csrf_")
 
 
-def test_registered_unsafe_routes_accept_a_valid_token(web_service):
-    """A valid token must pass CSRF on every unsafe route (no hidden exemptions)."""
+def _logout_and_reopen(client, token):
+    """Check the real logout, including the server-side session, before opening a new one."""
+    session = client.cookies.get(SESSION_COOKIE)
+    assert session and client.app.state.security.sessions.load(session) is not None
+    response = client.post("/logout", headers={"X-CSRF-Token": token}, follow_redirects=False)
+    assert response.status_code == 303
+    assert client.cookies.get(SESSION_COOKIE) is None
+    assert client.app.state.security.sessions.load(session) is None
+    fresh = token_from_page(client)
+    assert fresh != token and client.cookies.get(SESSION_COOKIE) not in (None, session)
+    return fresh
 
+
+async def _accepted_write(scope, receive, send):
+    """Record successful routing without invoking models, imports, deletions or jobs."""
+    response = Response(status_code=204, headers={"X-Test-Route": scope["route"].path})
+    await response(scope, receive, send)
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["registered", "reversed"])
+def test_registered_unsafe_routes_accept_a_valid_token(web_service, monkeypatch, reverse):
+    """Exercise real routing and CSRF in both orders, with logout at opposite ends."""
+    # One sweep deliberately exceeds the normal per-user task allowance.
+    web_service.config.web_task_rate_limit = 1000
+    web_service.config.web_sensitive_rate_limit = 1000
     application = create_app(config=web_service.config, service=web_service)
-    unsafe = [
-        route
-        for route in application.routes
-        if getattr(route, "methods", None)
-        and {"POST", "PUT", "PATCH", "DELETE"} & set(route.methods)
-    ]
+    writes = []
+    for route in application.routes:
+        methods = set(getattr(route, "methods", None) or ()) - {"GET", "HEAD", "OPTIONS", "TRACE"}
+        if not methods:
+            continue
+        if route.path != "/logout":
+            monkeypatch.setattr(route, "app", _accepted_write)
+        writes.extend((method, route.path) for method in sorted(methods))
 
-    assert unsafe, "应用应当存在状态变更路由"
-    with TestClient(application) as client:
-        for route in unsafe:
-            # Logout rotates the session. Bootstrap the active session before each request.
-            token = token_from_page(client)
-            path = re.sub(r"\{[^}]+\}", "sample-id", route.path)
-            method = min(set(route.methods) & {"POST", "PUT", "PATCH", "DELETE"})
-            response = client.request(method, path, headers={"X-CSRF-Token": token})
-            if response.status_code == 403:
-                code = str(response.json().get("code", ""))
-                assert not code.startswith("csrf_"), f"{route.path} 拒绝了合法令牌"
+    # Guard against silently collecting the top-level logout route alone.
+    assert {("POST", "/logout"), ("POST", "/api/writing/evaluate")} <= set(writes)
+    if reverse:
+        writes.reverse()
+    with TestClient(application, follow_redirects=False) as client:
+        retired = token_from_page(client)
+        current = _logout_and_reopen(client, retired)
+        for method, template in writes:
+            path = re.sub(r"\{[^}]+\}", "sample-id", template)
+            missing = client.request(method, path)
+            assert missing.status_code == 403, (method, template)
+            assert missing.json()["code"] == "csrf_missing_token", (method, template)
+            stale = client.request(method, path, headers={"X-CSRF-Token": retired})
+            assert stale.status_code == 403, (method, template)
+            assert stale.json()["code"] == "csrf_invalid_token", (method, template)
+            if (method, template) == ("POST", "/logout"):
+                retired, current = current, _logout_and_reopen(client, current)
+            else:
+                response = client.request(method, path, headers={"X-CSRF-Token": current})
+                assert response.status_code == 204, (method, template)
+                assert response.headers["X-Test-Route"] == template
 
 
 def test_bootstrap_helper_returns_a_usable_token(web_service):
