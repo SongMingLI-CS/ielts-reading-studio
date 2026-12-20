@@ -17,7 +17,9 @@
         if (row) row.querySelector('.status').textContent = unit.status_label || unit.status;
       }
       if (terminal.has(data.job_status)) {
-        connection.textContent = '更新完成';
+        // Job actions are rendered by the server. Refresh a GET once at completion.
+        connection.textContent = '正在更新任务操作';
+        window.location.reload();
         return;
       }
       connection.textContent = '已连接，正在自动更新';

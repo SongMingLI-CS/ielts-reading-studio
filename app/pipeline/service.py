@@ -451,10 +451,15 @@ class ReadingStudioService:
         question_types: list[QuestionType] | None = None,
         idempotency_key: str | None = None,
         retry_of: str | None = None,
+        expected_approval: tuple[str | None, str | None] | None = None,
     ) -> dict[str, Any]:
         approval = self.repository.get_latest_corpus_approval(corpus_id)
         if not self._approval_matches(approval):
             raise PermissionError("A completed sample must be explicitly approved before batch generation")
+        if expected_approval is not None and expected_approval != (
+            approval["payload"]["unit_id"], approval["payload"]["package_version"]
+        ):
+            raise PermissionError("样篇或批准版本已变化，请从材料页重新核对范围")
         approved_difficulty = Difficulty(approval["payload"]["difficulty"])
         approved_types = [QuestionType(value) for value in approval["payload"]["question_types"]]
         selected_difficulty = difficulty or approved_difficulty
@@ -785,6 +790,22 @@ class ReadingStudioService:
             raise ValueError("本批暂无可重试单元，请核对后续作业")
         return self.create_job(job.corpus_id, [unit.ordinal for unit in units], retry_of=job_id)
 
+    def continue_undispatched(self, job_id: str):
+        """Enqueue only the unsubmitted tail, never repairs or failed attempts."""
+        job = self.queue.get(job_id)
+        if not job or job.kind != READING_KIND or job.status != "completed_with_errors":
+            raise ValueError("只能接续部分完成的阅读生成任务")
+        payload = job.payload
+        units = undispatched_units(payload, self.repository.list_job_units(job_id, current_only=True))
+        if not units:
+            raise ValueError("本批没有可接续的未派发单元，请刷新后核对")
+        return self.create_job(
+            job.corpus_id, [unit.ordinal for unit in units], retry_of=job_id,
+            batch_size=payload.get("batch_size"), concurrency=payload.get("concurrency"),
+            difficulty=units[0].difficulty, question_types=units[0].question_types,
+            expected_approval=(payload.get("sample_id"), payload.get("sample_version")),
+        )
+
     def load_package(self, unit_id: str) -> ReadingPackage:
         sample = self.repository.get_review_sample(unit_id)
         revision = json.loads(sample["payload"]).get("active_revision") if sample else None
@@ -853,3 +874,13 @@ def _remove_path(path: Path) -> None:
             elif child.is_dir():
                 child.rmdir()
         path.rmdir()
+
+
+def undispatched_units(payload: dict, units: list[GenerationUnit]) -> list[GenerationUnit]:
+    """Legacy and interrupted jobs cannot infer dispatch from unit state alone."""
+    ids = payload.get("undispatched_unit_ids")
+    if not isinstance(ids, list) or not all(isinstance(uid, str) for uid in ids):
+        return []
+    pending = set(ids).intersection(payload.get("unit_ids") or ())
+    pending.difference_update(payload.get("released_units") or {})
+    return [u for u in units if u.id in pending and u.status == UnitStatus.INDEXED]

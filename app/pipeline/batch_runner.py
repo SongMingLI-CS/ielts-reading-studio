@@ -24,6 +24,7 @@ class BatchRunSummary:
     failed: list[str] = field(default_factory=list)
     needs_review: list[str] = field(default_factory=list)
     blocked: bool = False
+    undispatched: list[str] = field(default_factory=list)
 
 
 class BatchRunner:
@@ -73,6 +74,7 @@ class BatchRunner:
         pending_units = iter(candidates)
         in_flight: dict[Future, GenerationUnit] = {}
         consecutive_failures = 0
+        stop_dispatch = False
 
         with ThreadPoolExecutor(max_workers=concurrency) as executor:
             self._fill(executor, in_flight, pending_units, job_id, concurrency)
@@ -106,12 +108,15 @@ class BatchRunner:
                         else:
                             summary.failed.append(unit.id)
                             consecutive_failures += 1
+                    # Do not refill after the limit while earlier submissions are draining.
+                    if consecutive_failures >= self.config.max_consecutive_failures:
+                        stop_dispatch = True
                     if len(summary.completed) and len(summary.completed) % 20 == 0:
                         self._write_summary(job_id, summary)
                 current = self.repository.get_job(job_id)
                 should_stop = (
                     summary.blocked
-                    or consecutive_failures >= self.config.max_consecutive_failures
+                    or stop_dispatch
                     or current is None
                     or current["status"] in {"paused", "cancelled", "blocked"}
                 )
@@ -123,11 +128,20 @@ class BatchRunner:
             persisted = {unit.id: unit.status for unit in self.repository.list_job_units(job_id)}
             missing = [uid for uid in expected if persisted.get(uid) != UnitStatus.COMPLETED]
             summary.completed = [uid for uid in summary.completed if uid not in missing]
-            summary.failed.extend(uid for uid in missing if uid not in summary.failed + summary.needs_review)
+            # Only the untouched tail of this iterator is known not to have been sent
+            # to a worker in this run. A crash can leave a dispatched unit indexed too.
+            summary.undispatched = [
+                unit.id for unit in pending_units if persisted.get(unit.id) == UnitStatus.INDEXED
+            ]
+            classified = set(summary.failed + summary.needs_review + summary.undispatched)
+            summary.failed.extend(uid for uid in missing if uid not in classified)
             status = "completed" if not missing and not summary.failed else "completed_with_errors"
             self.repository.update_job(
                 job_id, status=status, expected="running",
-                payload={**job["payload"], "incomplete_unit_ids": missing},
+                payload={
+                    **job["payload"], "incomplete_unit_ids": missing,
+                    "undispatched_unit_ids": summary.undispatched,
+                },
             )
         self._write_summary(job_id, summary)
         return summary
@@ -186,6 +200,7 @@ class BatchRunner:
                 "job_id": job_id,
                 "unit_count": total,
                 "unresolved": total - completed - failed,
+                "undispatched": len(summary.undispatched),
                 "blocked": summary.blocked,
                 "completed": completed,
                 "failed": failed,

@@ -305,7 +305,9 @@ def test_failed_novel_job_explains_itself_from_the_component_report(
     assert "job-novel" in page.text
     # 状态与动作跟着状态走：已失败的任务不该出现「暂停/继续」
     assert "状态：<strong id=\"job-status\">已失败</strong>" in page.text
-    assert "仅重试失败" in page.text
+    assert "仅重试失败" not in page.text
+    assert 'href="/novel">前往小说书库' in page.text
+    assert client.post("/jobs/job-novel/retry", follow_redirects=False).status_code == 409
     assert ">暂停<" not in page.text and ">继续<" not in page.text
     # 小说作业本来就没有生成单元：空表要换成一句解释，而不是一张「什么都没列」的表格
     assert "这个任务没有生成单元" in page.text
@@ -387,7 +389,7 @@ def test_job_monitor_pause_and_unit_json(client, web_service, completed_unit):
     assert "暂停" in detail.text and "取消" in detail.text
     assert "仅重试失败" not in detail.text
     assert 'src="/static/request.js?v=1"' in detail.text
-    assert 'src="/static/jobs.js?v=3"' in detail.text
+    assert 'src="/static/jobs.js?v=4"' in detail.text
 
     paused = client.post("/jobs/job-1/pause", follow_redirects=False)
     assert paused.status_code == 303
@@ -466,7 +468,9 @@ def test_units_waiting_for_a_human_are_reachable_under_the_failed_filter(
     page = client.get("/jobs")
     assert "部分失败" in page.text
     assert "待人工确认 1 个单元" in page.text
-    assert "查看并重试" in page.text
+    assert "查看待复核单元" in page.text
+    detail = client.get("/jobs/job-review")
+    assert 'href="/review">待人工确认' in detail.text and "仅重试失败" not in detail.text
     # 内部枚举不出现在页面上
     assert "completed_with_errors" not in page.text
 

@@ -165,7 +165,9 @@ class JobWorker:
         handler = self.handlers.get(job.kind)
         if handler is None:
             LOGGER.error("未知作业类型 kind=%s job_id=%s", job.kind, job.id)
-            self.queue.release(job.id, self.worker_id, status=FAILED, error_code="unknown_job_kind")
+            self.queue.release(
+                job.id, self.worker_id, status=FAILED, error_code="unknown_job_kind", attempt=job.attempts,
+            )
             return self.queue.get(job.id)
 
         heartbeat = Heartbeat(self.queue, job.id, self.worker_id)

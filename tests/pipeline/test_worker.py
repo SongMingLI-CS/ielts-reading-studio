@@ -197,3 +197,39 @@ def test_revoked_sample_blocks_queued_batch_before_first_model_request(tmp_path)
     result = JobWorker(service).run_once()
     assert result.id == job["id"] and result.status == "blocked"
     assert result.worker_id is None and not provider.requests
+
+
+def test_missing_handler_cannot_terminate_a_reused_worker_id(tmp_path: Path, monkeypatch):
+    queue, database = make_queue(tmp_path)
+    queue.enqueue(corpus_id="corpus-1", job_id="job-1")
+    claim = queue.claim
+
+    def late_claim(worker_id, **kwargs):
+        previous = claim(worker_id, **kwargs)
+        expire_lease(database, previous.id)
+        assert queue.reclaim_expired() == [previous.id]
+        successor = claim(worker_id, **kwargs)
+        assert successor.id == previous.id and successor.attempts == previous.attempts + 1
+        return previous
+
+    monkeypatch.setattr(queue, "claim", late_claim)
+    worker = JobWorker(
+        FakeService(database), queue=queue, worker_id="shared",
+        kinds=("reading_generation",), handlers={"other": lambda _: None},
+    )
+    current = worker.run_once()
+    assert current.status == "running" and current.attempts == 2
+    assert current.worker_id == "shared" and current.error_code is None
+    assert queue.release(current.id, "shared", status="completed", attempt=current.attempts)
+
+
+def test_missing_handler_still_fails_its_own_job(tmp_path: Path):
+    queue, database = make_queue(tmp_path)
+    queue.enqueue(corpus_id="corpus-1", job_id="job-1")
+    worker = JobWorker(
+        FakeService(database), queue=queue,
+        kinds=("reading_generation",), handlers={"other": lambda _: None},
+    )
+    final = worker.run_once()
+    assert final.status == "failed" and final.error_code == "unknown_job_kind"
+    assert final.worker_id is None

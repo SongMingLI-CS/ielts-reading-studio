@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from hashlib import sha256
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query
 from fastapi.responses import RedirectResponse
@@ -12,8 +12,14 @@ from starlette.requests import Request
 from app.cli import parse_range
 from app.models import Difficulty, QuestionType, UnitStatus
 from app.pipeline.novel_runner import failure_hint, failure_label
-from app.pipeline.queue import ACTIVE_STATUSES, SAMPLE_KIND, QueueLimitError
-from app.pipeline.service import ReadingStudioService
+from app.pipeline.queue import (
+    ACTIVE_STATUSES,
+    NOVEL_KIND,
+    READING_KIND,
+    SAMPLE_KIND,
+    QueueLimitError,
+)
+from app.pipeline.service import ReadingStudioService, undispatched_units
 from app.pipeline.tasks import queue_sample, queue_status_for, sample_status_path
 from app.planning.units import DEFAULT_QUESTION_TYPES, default_question_types
 from app.security.budget import BudgetError
@@ -349,13 +355,18 @@ def _job_row(service: ReadingStudioService, job: dict[str, Any]) -> dict[str, An
     done = counts.get(UnitStatus.COMPLETED.value, 0)
     failed = counts.get(UnitStatus.FAILED.value, 0)
     needs_review = counts.get(UnitStatus.NEEDS_REVIEW.value, 0)
-    # 单元失败或待人工确认都算"这个任务有事要处理"：批次跑完时这两类会把任务
-    # 标成 completed_with_errors，筛选与"查看并重试"按钮都要看得见它们。
+    # A failed batch can require review or continuation instead of a retry.
     has_failures = bool(failed or needs_review or job["status"] in {"failed", "completed_with_errors"})
     released = payload.get("released_units") or {}
-    transferred = bool(released) and not any(
+    reading = job.get("kind") == READING_KIND
+    retryable = reading and job["status"] in {"failed", "completed_with_errors"} and any(
         unit.status == UnitStatus.FAILED and unit.id not in released for unit in units
     )
+    tail = (
+        undispatched_units(payload, units)
+        if reading and job["status"] == "completed_with_errors" else []
+    )
+    transferred = bool(released) and not retryable and not tail
     span = _ordinal_span(ordinals)
     kind_label = job_kind_label(job.get("kind") or "")
     return {
@@ -376,6 +387,10 @@ def _job_row(service: ReadingStudioService, job: dict[str, Any]) -> dict[str, An
         "sample": job.get("kind") == SAMPLE_KIND,
         "released_count": len(released),
         "transferred": transferred,
+        "novel": job.get("kind") == NOVEL_KIND,
+        "retryable": retryable,
+        "undispatched": len(tail),
+        "remaining_range": "、".join(str(unit.ordinal) for unit in tail),
         "progress": round(done / total * 100) if total else 0,
         "difficulty": payload.get("difficulty"),
         "question_types": payload.get("question_types") or [],
@@ -515,10 +530,7 @@ def job_detail(
             # 按钮只在该状态真的能用时出现：对已失败的任务显示「暂停/继续」只会让人误点。
             "can_pause": status in {"queued", "running"},
             "can_resume": status in {"paused", "blocked"},
-            "can_retry": (
-                status in {"failed", "completed_with_errors"}
-                and not summary["sample"] and not summary["transferred"]
-            ),
+            "can_retry": summary["retryable"],
             "can_cancel": status in ACTIVE_JOB_STATUSES,
             "failure": _failure_summary(service, job, units, queue_state.get("error_code")),
         },
@@ -587,10 +599,14 @@ def resume_job(
 def retry_job(
     job_id: str,
     service: Annotated[ReadingStudioService, Depends(get_service)],
+    scope: Annotated[Literal["failed", "undispatched"], Form()] = "failed",
 ):
-    """Create a fresh job for the failed units; nothing runs inside this request."""
+    """Keep the original failed-only default. Continuing the untouched tail is opt-in."""
     try:
-        job = service.retry_job(job_id, failed_only=True)
+        if scope == "undispatched":
+            job = service.continue_undispatched(job_id)
+        else:
+            job = service.retry_job(job_id, failed_only=True)
     except QueueLimitError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except BudgetError as exc:
