@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,6 +20,20 @@ from app.pipeline.queue import NOVEL_KIND
 from app.pipeline.service import ReadingStudioService
 from app.pipeline.worker import JobWorker
 from app.storage.repositories import SYSTEM_CORPUS_ID
+
+
+def simulate_cli(monkeypatch, run):
+    """Adapt the existing immediate-exit examples without replacing global subprocess APIs."""
+    def popen(command, **kwargs):
+        result = run(command, **kwargs)
+        return SimpleNamespace(
+            wait=lambda timeout: result.returncode, poll=lambda: result.returncode,
+            returncode=result.returncode,
+        )
+
+    monkeypatch.setattr("app.pipeline.novel_runner.subprocess", SimpleNamespace(
+        Popen=popen, run=run, STDOUT=subprocess.STDOUT, TimeoutExpired=subprocess.TimeoutExpired,
+    ))
 
 
 def make_studio(tmp_path: Path) -> ReadingStudioService:
@@ -57,7 +72,7 @@ def test_worker_runs_a_novel_job_through_the_component_cli(
               file=kwargs["stdout"])
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr("app.pipeline.novel_runner.subprocess.run", fake_run)
+    simulate_cli(monkeypatch, fake_run)
     studio.queue.enqueue(
         corpus_id=ensure_system_corpus(studio),
         kind=NOVEL_KIND,
@@ -81,10 +96,7 @@ def test_worker_runs_a_novel_job_through_the_component_cli(
 
 def test_novel_runner_marks_failures_and_propagates_them(tmp_path: Path, monkeypatch) -> None:
     status_path = tmp_path / "run_status.json"
-    monkeypatch.setattr(
-        "app.pipeline.novel_runner.subprocess.run",
-        lambda command, **kwargs: subprocess.CompletedProcess(command, 2),
-    )
+    simulate_cli(monkeypatch, lambda command, **kwargs: subprocess.CompletedProcess(command, 2))
 
     try:
         run_novel_job(
@@ -119,7 +131,7 @@ def test_exit_code_zero_without_chapters_is_recorded_not_hidden(
         kwargs["stdout"].write(output)
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr("app.pipeline.novel_runner.subprocess.run", emit)
+    simulate_cli(monkeypatch, emit)
 
     with pytest.raises(RuntimeError, match="no_chapters"):
         run_novel_job(
@@ -161,7 +173,7 @@ def test_billing_failures_explain_the_balance_and_the_retry_path(
         kwargs["stdout"].write(output)
         return subprocess.CompletedProcess(command, 1)
 
-    monkeypatch.setattr("app.pipeline.novel_runner.subprocess.run", emit)
+    simulate_cli(monkeypatch, emit)
 
     try:
         run_novel_job(
@@ -214,7 +226,7 @@ def test_latest_run_in_the_append_only_log_decides_the_outcome(
         kwargs["stdout"].write(output)
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr("app.pipeline.novel_runner.subprocess.run", emit)
+    simulate_cli(monkeypatch, emit)
 
     run_novel_job(
         None,
@@ -237,8 +249,7 @@ def test_unreported_run_never_reuses_last_summary(tmp_path, monkeypatch):
     log = tmp_path / "reports" / "web-generation.log"
     log.parent.mkdir()
     log.write_text('{"requested": 1, "completed": [1], "failed": {}}\n', encoding="utf8")
-    monkeypatch.setattr("app.pipeline.novel_runner.subprocess.run",
-                        lambda command, **kwargs: subprocess.CompletedProcess(command, 0))
+    simulate_cli(monkeypatch, lambda command, **kwargs: subprocess.CompletedProcess(command, 0))
     with pytest.raises(RuntimeError, match="summary"):
         run_novel_job(None, {"config_path": str(tmp_path / "config.yaml"), "status_path": str(path),
                              "run_id": "current"})
@@ -258,7 +269,7 @@ def test_runner_normalizes_real_cli_shapes(tmp_path, monkeypatch, report, succes
         print(json.dumps(report), file=kwargs["stdout"])
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr("app.pipeline.novel_runner.subprocess.run", child)
+    simulate_cli(monkeypatch, child)
     path = tmp_path / "run_status.json"
     payload = {"config_path": str(tmp_path / "c.yaml"), "status_path": str(path)}
     if success:

@@ -16,9 +16,11 @@ from typing import TYPE_CHECKING, Any
 
 from app.resources import COMPONENT_ROOT
 from app.storage.artifacts import ArtifactStore
+from app.storage.lease import LeaseLost, checked_write, current_job_id, owns_job
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids an import cycle
     from app.pipeline.service import ReadingStudioService
+    from app.pipeline.worker import JobContext
 
 
 def _write_status(path: Path, payload: dict[str, Any]) -> None:
@@ -172,9 +174,86 @@ def _read_back_attempt(log_path: Path) -> dict[str, Any]:
     return payload
 
 
-def run_novel_job(_service: Any, payload: dict[str, Any]) -> int:
-    """Execute the component CLI for one queued batch and record the outcome."""
+def _require_running(context: JobContext | None) -> None:
+    """Observe cancellation promptly, independently of the slower heartbeat thread."""
+    if context is None:
+        if current_job_id() is not None:
+            raise LeaseLost("a queued novel run requires its worker context")
+        return
+    job = context.job
+    current = context.queue.get(job.id)
+    if (not owns_job(job.id) or context.heartbeat.lost or current is None
+            or current.status != "running" or current.worker_id != job.worker_id
+            or current.attempts != job.attempts or current.lease_expires_at is None
+            or current.lease_expired):
+        raise LeaseLost("novel job stopped, expired or reassigned")
 
+
+def _stop_child(child: subprocess.Popen, marker: Path) -> None:
+    """Only signal the handle we started and bound both waits."""
+    try:
+        for stop in (child.terminate, child.kill):
+            if child.poll() is not None:
+                return
+            try:
+                stop()
+            except OSError:
+                # The child may be in the middle of exiting. Reap or escalate.
+                pass
+            try:
+                child.wait(timeout=2.0)
+                return
+            except subprocess.TimeoutExpired:
+                continue
+        if child.poll() is None:
+            raise RuntimeError("novel CLI exit unconfirmed; inspect the book before retrying")
+    except BaseException:
+        # Do not let a successor run on top of an unconfirmed child.
+        marker.touch(exist_ok=True)
+        raise
+
+
+def _run_child(command: list[str], log: Any, context: JobContext | None, marker: Path) -> int:
+    child = None
+    try:
+        _require_running(context)
+        database = context.queue.database if context is not None else None
+        # Only the launch is serialized against cancellation. No SQL transaction
+        # remains open while the component runs or while we stop the child.
+        with checked_write(database, for_dispatch=True):
+            if context is not None and context.heartbeat.lost:
+                raise LeaseLost("novel worker heartbeat lost")
+            child = subprocess.Popen(
+                command, cwd=COMPONENT_ROOT, stdout=log, stderr=subprocess.STDOUT,
+            )
+        while True:
+            try:
+                code = child.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                _require_running(context)
+                continue
+            _require_running(context)
+            return code
+    except BaseException:
+        if child is not None:
+            _stop_child(child, marker)
+        raise
+
+
+def run_novel_job(
+    _service: Any, payload: dict[str, Any], *, context: JobContext | None = None,
+) -> int:
+    """Serialize same-book runs through shutdown, including handoff after cancellation."""
+    root = Path(payload["status_path"]).parent
+    with ArtifactStore(root).resource_gate("novel-component"):
+        _require_running(context)
+        marker = root / ".novel-component-exit-unconfirmed"
+        if marker.exists():
+            raise RuntimeError("请核实上次小说组件进程已经退出，再移除退出状态待核实标记")
+        return _run_batch(payload, context, marker)
+
+
+def _run_batch(payload: dict[str, Any], context: JobContext | None, marker: Path) -> int:
     config_path = Path(payload["config_path"])
     status_path = Path(payload["status_path"])
     description = str(payload.get("description") or "情境小说生成")
@@ -184,23 +263,30 @@ def run_novel_job(_service: Any, payload: dict[str, Any]) -> int:
     log_path = status_path.parent / "reports" / "web-generation.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        # Never interpret a previous run's tail as this job's output.
-        with tempfile.TemporaryDirectory(prefix="attempt-", dir=log_path.parent) as folder:
-            current = Path(folder) / "generation.log"
-            with current.open("w", encoding="utf-8") as log:
-                result = subprocess.run(
-                    [sys.executable, "-X", "utf8", "-m", "ielts_novel.cli", *arguments,
-                     "--config", str(config_path)],
-                    cwd=COMPONENT_ROOT, stdout=log, stderr=subprocess.STDOUT, check=False,
-                )
-            attempt = _read_back_attempt(current)
-            with current.open("rb") as stream, log_path.open("ab") as archive:
-                shutil.copyfileobj(stream, archive)
+        # Retain interrupted attempts separately. A later run never parses them.
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix="attempt-", suffix=".log",
+            dir=log_path.parent, delete=False,
+        ) as log:
+            current = Path(log.name)
+            code = _run_child(
+                [sys.executable, "-X", "utf8", "-m", "ielts_novel.cli", *arguments,
+                 "--config", str(config_path)],
+                log, context, marker,
+            )
+        attempt = _read_back_attempt(current)
+        _require_running(context)
+        with current.open("rb") as stream, log_path.open("ab") as archive:
+            shutil.copyfileobj(stream, archive)
+        current.unlink()
+    except LeaseLost:
+        raise
     except Exception:
+        _require_running(context)
         _write_status(status_path, {**info, "status": "failed", "outcome": "failed"})
         raise
     requested = attempt["chapters_requested"]
-    if result.returncode or attempt["chapters_failed"]:
+    if code or attempt["chapters_failed"]:
         outcome = "failed"
     elif requested is None:
         outcome = "missing_summary"
@@ -213,10 +299,11 @@ def run_novel_job(_service: Any, payload: dict[str, Any]) -> int:
     else:
         outcome = "ok"
     success = outcome in {"ok", "nothing_pending"}
+    _require_running(context)
     _write_status(status_path, {
         **info, **attempt, "status": "completed" if success else "failed",
-        "return_code": result.returncode, "outcome": outcome,
+        "return_code": code, "outcome": outcome,
     })
     if not success:
-        raise RuntimeError(f"novel component exited with code {result.returncode} ({outcome})")
+        raise RuntimeError(f"novel component exited with code {code} ({outcome})")
     return 0

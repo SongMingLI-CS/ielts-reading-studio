@@ -48,7 +48,7 @@ def novel_component_handler(context: JobContext) -> Any:
 
     from app.pipeline.novel_runner import run_novel_job
 
-    return run_novel_job(context.service, context.job.payload)
+    return run_novel_job(context.service, context.job.payload, context=context)
 
 
 def reading_sample_handler(context: JobContext) -> Any:
