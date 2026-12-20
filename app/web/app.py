@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.config import AppConfig
 from app.pipeline.queue import READING_KIND, SAMPLE_KIND
 from app.pipeline.service import ReadingStudioService
+from app.resources import ROOT
 from app.security.sessions import SESSION_COOKIE
 from app.security.settings import build_security_runtime
 
@@ -98,23 +99,6 @@ def create_app(
     application.include_router(settings_router)
     application.include_router(scholar_router)
     application.include_router(writing_router)
-    static_dir = Path(__file__).parents[2] / "static"
-    application.mount("/static", StaticFiles(directory=static_dir), name="static")
-    return application
-
-
-    application.include_router(home_router)
-    application.include_router(corpora_router)
-    application.include_router(jobs_router)
-    application.include_router(practice_router)
-    application.include_router(knowledge_router)
-    application.include_router(exports_router)
-    application.include_router(novel_router)
-    application.include_router(backup_router)
-    application.include_router(review_router)
-    application.include_router(vocabulary_router)
-    application.include_router(settings_router)
-    application.include_router(writing_router)
-    static_dir = Path(__file__).parents[2] / "static"
+    static_dir = ROOT / "static"
     application.mount("/static", StaticFiles(directory=static_dir), name="static")
     return application

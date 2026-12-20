@@ -7,14 +7,14 @@ without touching each render call.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from fastapi.templating import Jinja2Templates
 from jinja2 import pass_context
 from markdown_it import MarkdownIt
 from markupsafe import Markup, escape
 
-TEMPLATES_DIR = Path(__file__).parents[2] / "templates"
+from app.resources import ROOT
+
+TEMPLATES_DIR = ROOT / "templates"
 _MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table")
 
 

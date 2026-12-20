@@ -10,6 +10,7 @@ from starlette.requests import Request
 from app.models import Corpus, GenerationUnit, UnitStatus
 from app.novel_paths import current_novel_root
 from app.pipeline.service import ReadingStudioService
+from app.resources import COMPONENT_ROOT
 from app.vocabulary import due_rows, study_rows
 
 from .dependencies import get_service
@@ -50,13 +51,7 @@ def dashboard(
             )
         except (OSError, ValueError, TypeError, AttributeError):
             pass
-    catalog_path = (
-        Path(__file__).parents[2]
-        / "components"
-        / "context-novel"
-        / "data"
-        / "vocabulary.json"
-    )
+    catalog_path = COMPONENT_ROOT / "data" / "vocabulary.json"
     try:
         info = catalog_path.stat()
         catalog_size = _catalog_size(catalog_path, info.st_mtime_ns, info.st_size)

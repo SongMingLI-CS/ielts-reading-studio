@@ -28,6 +28,7 @@ from starlette.requests import Request
 from app.pipeline.novel_runner import failure_hint, failure_label
 from app.pipeline.queue import ACTIVE_STATUSES, NOVEL_KIND, QueueLimitError
 from app.pipeline.service import ReadingStudioService
+from app.resources import COMPONENT_ROOT
 from app.security.uploads import check_magic, validate_extension
 from app.storage.artifacts import GateBusy
 
@@ -51,7 +52,6 @@ from .templating import templates
 
 router = APIRouter(prefix="/novel")
 TEMPLATES = templates()
-COMPONENT_ROOT = Path(__file__).parents[2] / "components" / "context-novel"
 ALLOWED_EXTENSIONS = {".txt", ".docx", ".epub"}
 MAX_UPLOAD_BYTES = 250 * 1024 * 1024
 

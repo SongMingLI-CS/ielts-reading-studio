@@ -14,13 +14,11 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from app.resources import COMPONENT_ROOT
 from app.storage.artifacts import ArtifactStore
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids an import cycle
     from app.pipeline.service import ReadingStudioService
-
-#: The component is vendored in this repository and keeps its own CLI entry point.
-COMPONENT_ROOT = Path(__file__).resolve().parents[2] / "components" / "context-novel"
 
 
 def _write_status(path: Path, payload: dict[str, Any]) -> None:

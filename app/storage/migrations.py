@@ -28,6 +28,8 @@ from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.resources import BUNDLED, ROOT
+
 #: Revision that describes the schema as it existed before migrations were introduced.
 BASELINE_REVISION = "0001"
 
@@ -73,21 +75,16 @@ class MigrationResult:
         return not self.changed
 
 
-def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[2]
-
-
 def alembic_config(database_url: str) -> Config:
     """Build an Alembic config whose URL is supplied by the caller, never by the ini file."""
 
-    ini_path = _repo_root() / "alembic.ini"
-    if not ini_path.exists():  # pragma: no cover - only on a broken checkout
+    ini_path = ROOT / "alembic.ini"
+    if not BUNDLED and not ini_path.is_file():
         raise MigrationError(f"找不到 Alembic 配置：{ini_path}")
-    config = Config(str(ini_path))
-    # Alembic resolves `script_location` against the current working directory, so pin it
-    # to an absolute path: migrations must work from any cwd (deploy script, cron, tests).
-    config.set_main_option("script_location", str(ini_path.parent / "migrations"))
-    config.set_main_option("sqlalchemy.url", database_url)
+    # A wheel never reads deployment ini files from the launch directory.
+    config = Config() if BUNDLED else Config(str(ini_path))
+    config.set_main_option("script_location", str(ROOT / "migrations").replace("%", "%%"))
+    config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
     return config
 
 

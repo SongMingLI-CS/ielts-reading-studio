@@ -19,9 +19,33 @@ dev = ["pytest", "pytest-asyncio", "httpx", "ruff"]
 [project.scripts]
 ielts-reading = "app.cli:main"
 
-[tool.setuptools.packages.find]
-where = [".", "components/context-novel/src"]
-include = ["app*", "ielts_novel*"]
+[tool.setuptools]
+include-package-data = false
+packages = [
+  "app", "app.agents", "app.exporters", "app.knowledge", "app.learning",
+  "app.parsers", "app.pipeline", "app.planning", "app.security", "app.storage",
+  "app.validators", "app.vocabulary", "app.web", "app.writing",
+  "ielts_novel", "ielts_novel.exporters", "ielts_novel.processors",
+  "ielts_novel.providers", "ielts_novel.storage",
+  "app._bundle.templates", "app._bundle.static", "app._bundle.migrations",
+  "app._bundle.novel.data",
+]
+
+[tool.setuptools.package-dir]
+"ielts_novel" = "components/context-novel/src/ielts_novel"
+"app._bundle.templates" = "templates"
+"app._bundle.static" = "static"
+"app._bundle.migrations" = "migrations"
+"app._bundle.novel.data" = "components/context-novel/data"
+
+[tool.setuptools.package-data]
+"app._bundle.templates" = ["*.html", "*/*.html", "*/*/*.html"]
+"app._bundle.static" = [
+  "*.css", "*.js", "media/code.webp", "media/library.webp",
+  "media/knowledge-glass.webp", "media/writing.webp",
+]
+"app._bundle.migrations" = ["script.py.mako", "versions/*.py"]
+"app._bundle.novel.data" = ["vocabulary.json", "vocabulary_seed.json"]
 
 [tool.pytest.ini_options]
 # Both suites run from the repository root so a single offline command covers the
