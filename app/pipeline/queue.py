@@ -220,6 +220,14 @@ class JobQueue:
                 if count >= active_limit:
                     raise QueueLimitError("当前任务队列已满，请稍后重试")
             connection.execute(insert(jobs).values(**values))
+            if kind == SAMPLE_KIND and exclusive_output:
+                try:
+                    unit = Repository.reserve_sample(connection, corpus_id, identifier)
+                except ValueError as exc:
+                    raise QueueLimitError(str(exc)) from exc
+                connection.execute(update(jobs).where(jobs.c.id == identifier).values(
+                    payload=func.json_set(jobs.c.payload, "$.sample_unit_id", unit.id),
+                ))
             row = connection.execute(select(jobs).where(jobs.c.id == identifier)).mappings().one()
             return _to_job(row)
 
@@ -386,6 +394,8 @@ class JobQueue:
                 )
                 .values(**values)
             )
+            if result.rowcount == 1 and status == FAILED:
+                Repository.rewind(connection, job_id)
         return result.rowcount == 1
 
     def reclaim_expired(self, *, max_attempts: int = 3) -> list[str]:

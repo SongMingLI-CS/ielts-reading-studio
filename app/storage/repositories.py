@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, func, insert, select, true, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError
@@ -39,14 +39,18 @@ from .database import (
     vocabulary_reviews,
     writing_evaluations,
 )
-from .lease import checked_write
+from .lease import checked_write, current_job_id
 
 RUNNING_RECOVERY_STATUSES: dict[UnitStatus, UnitStatus] = {
     UnitStatus.AUTHOR_GENERATING: UnitStatus.INDEXED,
     UnitStatus.PASSAGE_REVIEWING: UnitStatus.AUTHOR_REVISION_REQUIRED,
     UnitStatus.EXAMINER_GENERATING: UnitStatus.AUTHOR_REVISION_REQUIRED,
     UnitStatus.VALIDATING: UnitStatus.AUTHOR_REVISION_REQUIRED,
+    UnitStatus.EXAMINER_REVISION_REQUIRED: UnitStatus.AUTHOR_REVISION_REQUIRED,
 }
+
+_TERMINAL_JOBS = ("completed", "completed_with_errors", "failed", "cancelled")
+_STARTABLE = (UnitStatus.INDEXED, UnitStatus.FAILED, UnitStatus.AUTHOR_REVISION_REQUIRED, UnitStatus.PAUSED)
 
 
 def _payload(model: Any) -> str:
@@ -747,14 +751,19 @@ class Repository:
                 generation_units.c.status == UnitStatus.COMPLETED.value
             ).order_by(generation_units.c.id)))
 
-    def list_job_units(self, job_id: str) -> list[GenerationUnit]:
+    def list_job_units(self, job_id: str, *, current_only: bool = False) -> list[GenerationUnit]:
+        """Read live and released members in one snapshot. Only live rows can be retried."""
+        query = select(generation_units.c.payload).where(generation_units.c.job_id == job_id)
+        if not current_only:
+            released = func.json_each(jobs.c.payload, "$.released_units").table_valued("value")
+            query = query.union_all(
+                select(released.c.value).select_from(jobs.join(released, true())).where(
+                    jobs.c.id == job_id, jobs.c.status.in_(_TERMINAL_JOBS),
+                )
+            )
         with self.database.engine.connect() as connection:
-            rows = connection.execute(
-                select(generation_units)
-                .where(generation_units.c.job_id == job_id)
-                .order_by(generation_units.c.ordinal)
-            ).mappings()
-            return [_model(row, GenerationUnit) for row in rows]
+            members = [GenerationUnit.model_validate_json(raw) for raw in connection.scalars(query)]
+        return sorted(members, key=lambda unit: unit.ordinal)
 
     def latest_unit_errors(self, job_id: str, *, limit: int = 20) -> dict[str, dict[str, Any]]:
         """失败单元的最后一条阶段错误（一个单元一条）。
@@ -978,6 +987,76 @@ class Repository:
             rows = connection.execute(statement).mappings()
             return [_practice_attempt(row) for row in rows]
 
+    @staticmethod
+    def _bind_units(connection, job_id: str | None, corpus_id: str, ids: Sequence[str], *, retry_of=None):
+        """The caller has already reserved the SQLite writer for this transaction."""
+        eligible = (
+            generation_units.c.id.in_(ids),
+            generation_units.c.corpus_id == corpus_id,
+            generation_units.c.status.in_(_STARTABLE),
+            generation_units.c.job_id.is_(None) | generation_units.c.job_id.in_(
+                select(jobs.c.id).where(jobs.c.status.in_(_TERMINAL_JOBS), jobs.c.corpus_id == corpus_id)
+            ),
+            generation_units.c.job_id == retry_of if retry_of is not None else True,
+        )
+        # Freeze a former owner's result before the new job changes settings or status.
+        detached = {}
+        for row in connection.execute(select(
+            generation_units.c.id, generation_units.c.job_id, generation_units.c.payload,
+        ).where(*eligible, generation_units.c.job_id.is_not(None))):
+            detached.setdefault(row.job_id, {})[row.id] = json.loads(row.payload)
+        bound = connection.execute(update(generation_units).where(*eligible).values(
+            job_id=job_id, updated_at=func.now(),
+        ))
+        if bound.rowcount != len(ids):
+            raise ValueError("部分单元已被其他任务占用、已结束或不存在，请刷新后重试")
+        for previous, members in detached.items():
+            payload = json.loads(connection.scalar(select(jobs.c.payload).where(jobs.c.id == previous)))
+            payload.setdefault("released_units", {}).update(members)
+            connection.execute(update(jobs).where(jobs.c.id == previous).values(payload=_payload(payload)))
+
+    @staticmethod
+    def reserve_sample(connection, corpus_id: str, job_id: str | None) -> GenerationUnit:
+        """Reserve only the first unit. Finished units remain with their original job."""
+        row = connection.execute(select(generation_units).where(
+            generation_units.c.corpus_id == corpus_id,
+        ).order_by(generation_units.c.ordinal, generation_units.c.id).limit(1)).mappings().first()
+        if not row:
+            raise ValueError("没有可用的样篇单元")
+        unit = _model(row, GenerationUnit)
+        if unit.status in (UnitStatus.COMPLETED, UnitStatus.NEEDS_REVIEW, UnitStatus.CANCELLED):
+            return unit
+        # An unassigned revision may still belong to a live CLI process.
+        manual = row["job_id"] is None and job_id is not None
+        if unit.status not in _STARTABLE or (manual and unit.status not in (UnitStatus.INDEXED, UnitStatus.FAILED)):
+            raise ValueError("请先核对原任务，避免接管正在处理的样篇")
+        if row["job_id"] != job_id:
+            Repository._bind_units(connection, job_id, corpus_id, [unit.id])
+        return unit
+
+    def start_sample(self, unit: GenerationUnit) -> str | None:
+        """Also cover direct CLI work and queued samples created before unit reservation."""
+        job_id = current_job_id()
+        with checked_write(self.database, for_dispatch=True) as connection:
+            if job_id is not None:
+                job = connection.execute(select(jobs.c.payload).where(
+                    jobs.c.id == job_id, jobs.c.kind == "reading_sample", jobs.c.corpus_id == unit.corpus_id,
+                )).first()
+                if not job or json.loads(job.payload).get("sample_unit_id", unit.id) != unit.id:
+                    raise ValueError("样篇作业与材料不匹配")
+            current = self.reserve_sample(connection, unit.corpus_id, job_id)
+            if (current.id != unit.id or current.status != unit.status
+                    or current.source_text_hash != unit.source_text_hash
+                    or (current.status != UnitStatus.INDEXED and current != unit)):
+                raise ValueError("样篇单元已变化，请刷新后重试")
+            if current.status in _STARTABLE:
+                # Claim before releasing the lock, including unqueued CLI samples.
+                started = unit.model_copy(update={"status": UnitStatus.AUTHOR_GENERATING})
+                connection.execute(update(generation_units).where(
+                    generation_units.c.id == unit.id, generation_units.c.job_id == job_id,
+                ).values(status=started.status.value, payload=_payload(started), updated_at=func.now()))
+        return job_id
+
     def create_job(
         self,
         job_id: str,
@@ -993,10 +1072,9 @@ class Repository:
         approved_sample: tuple[str, str] | None = None,
     ) -> None:
         with checked_write(self.database) as connection:
-            terminal = ("completed", "completed_with_errors", "failed", "cancelled")
             if idempotency_key:
                 connection.execute(update(jobs).where(
-                    jobs.c.idempotency_key == idempotency_key, jobs.c.status.in_(terminal)
+                    jobs.c.idempotency_key == idempotency_key, jobs.c.status.in_(_TERMINAL_JOBS)
                 ).values(idempotency_key=None))
             connection.execute(insert(jobs).values(
                 id=job_id, corpus_id=corpus_id, status=status, payload=_payload(payload or {}),
@@ -1014,18 +1092,7 @@ class Repository:
                 return
             if not bind_units or list(bind_units) != (payload or {}).get("unit_ids"):
                 raise ValueError("作业必须包含与清单一致的有效单元")
-            released = select(jobs.c.id).where(jobs.c.status.in_(terminal))
-            bound = connection.execute(
-                update(generation_units)
-                .where(
-                    generation_units.c.id.in_(bind_units), generation_units.c.corpus_id == corpus_id,
-                    generation_units.c.status.not_in(("completed", "cancelled", "needs_review")),
-                    generation_units.c.job_id.is_(None) | generation_units.c.job_id.in_(released),
-                )
-                .values(job_id=job_id, updated_at=func.now())
-            )
-            if bound.rowcount != len(bind_units):
-                raise ValueError("部分单元已被其他任务占用、已结束或不存在，请刷新后重试")
+            self._bind_units(connection, job_id, corpus_id, bind_units, retry_of=payload.get("retry_of"))
             for unit in configured:
                 # Configuration is frozen once the unit leaves indexed.
                 current = connection.scalar(select(generation_units.c.payload).where(

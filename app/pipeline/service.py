@@ -353,8 +353,12 @@ class ReadingStudioService:
         if not units:
             raise ValueError("Corpus has no reliable generation units")
         selected_types = question_types or default_question_types(difficulty)
-        unit = self.configure_units(corpus_id, [units[0].ordinal], difficulty, selected_types)[0]
-        return self.unit_runner(self.build_question_index()).run(unit.id)
+        unit = self.configure_units(
+            corpus_id, [units[0].ordinal], difficulty, selected_types, persist=False,
+        )[0]
+        runner = self.unit_runner(self.build_question_index())
+        job_id = self.repository.start_sample(unit)
+        return runner.run(unit.id, job_id=job_id)
 
     def configure_units(
         self,
@@ -446,18 +450,8 @@ class ReadingStudioService:
         difficulty: Difficulty | None = None,
         question_types: list[QuestionType] | None = None,
         idempotency_key: str | None = None,
+        retry_of: str | None = None,
     ) -> dict[str, Any]:
-        if idempotency_key:
-            # A double-clicked "start" must not buy two batches of model calls.
-            existing = self.queue.find_active_by_key(idempotency_key)
-            if existing is not None:
-                return self.repository.get_job(existing.id)
-        running = self.queue.running_count()
-        if running >= self.config.max_active_jobs:
-            raise QueueLimitError(
-                f"已有 {running} 个排队或运行中的任务（上限 {self.config.max_active_jobs}）；"
-                "请等待完成，或先暂停/取消旧任务再提交"
-            )
         approval = self.repository.get_latest_corpus_approval(corpus_id)
         if not self._approval_matches(approval):
             raise PermissionError("A completed sample must be explicitly approved before batch generation")
@@ -467,6 +461,29 @@ class ReadingStudioService:
         selected_types = question_types or approved_types
         if selected_difficulty != approved_difficulty or selected_types != approved_types:
             raise PermissionError("Batch settings must match the explicitly approved sample")
+
+        def reuse(existing):
+            # The same sorted key may refer to another order or a superseded approval.
+            snapshot = existing.payload
+            if (existing.kind != READING_KIND or existing.corpus_id != corpus_id
+                    or snapshot.get("sample_id") != approval["payload"]["unit_id"]
+                    or snapshot.get("sample_version") != approval["payload"]["package_version"]
+                    or snapshot.get("difficulty") != selected_difficulty.value
+                    or snapshot.get("question_types") != [value.value for value in selected_types]):
+                raise ValueError("同一请求的作业配置或样篇版本已变化，请先核对原任务")
+            return self.repository.get_job(existing.id)
+
+        if idempotency_key:
+            # A double-clicked "start" must not buy two batches of model calls.
+            existing = self.queue.find_active_by_key(idempotency_key)
+            if existing is not None:
+                return reuse(existing)
+        running = self.queue.running_count()
+        if running >= self.config.max_active_jobs:
+            raise QueueLimitError(
+                f"已有 {running} 个排队或运行中的任务（上限 {self.config.max_active_jobs}）；"
+                "请等待完成，或先暂停/取消旧任务再提交"
+            )
         units = [
             unit
             for unit in self.configure_units(
@@ -517,6 +534,8 @@ class ReadingStudioService:
             "difficulty": selected_difficulty.value,
             "question_types": [value.value for value in selected_types],
         }
+        if retry_of is not None:
+            payload["retry_of"] = retry_of
         try:
             self.repository.create_job(
                 job_id,
@@ -538,7 +557,7 @@ class ReadingStudioService:
             existing = self.queue.find_active_by_key(idempotency_key)
             if existing is None:  # pragma: no cover - the winner is committed
                 raise
-            return self.repository.get_job(existing.id)
+            return reuse(existing)
         return self.repository.get_job(job_id)
     def run_job(self, job_id: str, *, question_index: QuestionIndex | None = None):
         if owns_job(job_id):
@@ -754,13 +773,17 @@ class ReadingStudioService:
         return self.run_job(job_id)
 
     def retry_job(self, job_id: str, *, failed_only: bool = True):
-        job = self.repository.get_job(job_id)
+        job = self.queue.get(job_id)
         if job is None:
             raise KeyError(f"Unknown job: {job_id}")
-        units = self.repository.list_job_units(job_id)
+        if job.kind != READING_KIND:
+            raise ValueError("只有阅读批次可以在此重试，请从对应材料页重新提交")
+        units = self.repository.list_job_units(job_id, current_only=True)
         if failed_only:
             units = [unit for unit in units if unit.status == UnitStatus.FAILED]
-        return self.create_job(job["corpus_id"], [unit.ordinal for unit in units])
+        if not units:
+            raise ValueError("本批暂无可重试单元，请核对后续作业")
+        return self.create_job(job.corpus_id, [unit.ordinal for unit in units], retry_of=job_id)
 
     def load_package(self, unit_id: str) -> ReadingPackage:
         sample = self.repository.get_review_sample(unit_id)

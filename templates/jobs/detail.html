@@ -23,9 +23,11 @@
   <p class="failure-where">{{ failure.log_hint }}</p>
 </section>
 {% endif %}
+{% if summary.released_count %}<p class="queue-state">已转交 {{ summary.released_count }} 个单元。此处保留转交前的状态，后续结果请查看新任务。</p>{% endif %}
+{% if summary.sample %}<p class="queue-state"><a href="/corpora/{{ job.corpus_id }}/configure">返回材料页核对样篇和审批状态</a></p>{% endif %}
 {% if can_retry and not failure %}<section class="failure-panel" aria-label="任务异常状态"><h2>任务未全部完成</h2><p>当前没有可展示的失败详情。可以重试失败单元；如果状态没有变化，请检查任务运行日志。</p></section>{% endif %}
 <div class="actions">{% if can_pause %}<form action="/jobs/{{ job.id }}/pause" method="post">{{ csrf_field() }}<button>暂停</button></form>{% endif %}{% if can_resume %}<form action="/jobs/{{ job.id }}/resume" method="post">{{ csrf_field() }}<button>继续</button></form>{% endif %}{% if can_retry %}<form action="/jobs/{{ job.id }}/retry" method="post">{{ csrf_field() }}<button>仅重试失败</button></form>{% endif %}{% if can_cancel %}<form action="/jobs/{{ job.id }}/cancel" method="post">{{ csrf_field() }}<button class="danger">取消</button></form>{% endif %}</div>
-{% if units %}<table class="job-units"><thead><tr><th>单元</th><th>状态</th></tr></thead><tbody id="unit-rows">{% include "partials/unit_rows.html" %}</tbody></table>{% else %}<p class="queue-state">这个任务没有生成单元：小说组件按章节自己记账，进度写在它的运行报告里（上面那块）。</p>{% endif %}
+{% if units %}<table class="job-units"><thead><tr><th>单元</th><th>状态</th></tr></thead><tbody id="unit-rows">{% include "partials/unit_rows.html" %}</tbody></table>{% elif not summary.sample %}<p class="queue-state">这个任务没有生成单元：小说组件按章节自己记账，进度写在它的运行报告里（上面那块）。</p>{% endif %}
 <script nonce="{{ csp_nonce() }}">window.JOB_ID={{ job.id|tojson }};window.JOB_STATUS={{ job.status|tojson }};</script>
 {% endblock %}
 {% block scripts %}<script src="/static/request.js?v=1"></script><script src="/static/jobs.js?v=3"></script>{% endblock %}

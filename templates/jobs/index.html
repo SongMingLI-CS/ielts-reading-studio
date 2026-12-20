@@ -24,7 +24,7 @@
     <span class="job-status job-status-{{ row.status_class }}">{{ row.status_label }}</span>
     <div class="corpus-progress" role="progressbar" aria-label="任务进度" aria-valuenow="{{ row.progress }}" aria-valuemin="0" aria-valuemax="100"><span style="width: {{ row.progress }}%"></span></div>
     <p class="ls-meta">{{ row.done }} / {{ row.total }} 单元完成{% if row.failed %} · 失败 {{ row.failed }} 个单元{% endif %}</p>
-    <a class="ls-text-action" href="/jobs/{{ row.id }}">{% if row.has_failures %}查看并重试{% else %}查看任务{% endif %} →</a>
+    <a class="ls-text-action" href="/jobs/{{ row.id }}">{% if row.sample %}查看样篇{% elif row.transferred %}查看原批次{% elif row.has_failures %}查看并重试{% else %}查看任务{% endif %} →</a>
   </div>
 </article>
 {% endfor %}
