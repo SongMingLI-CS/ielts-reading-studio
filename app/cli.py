@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Annotated
 
@@ -10,6 +11,7 @@ from app.config import AppConfig, ConfigurationError, redact_secrets
 from app.models import Difficulty
 from app.pipeline.service import ReadingStudioService
 from app.planning.units import default_question_types
+from app.storage.backup import verify_backup
 from app.storage.migrations import MigrationError, schema_status_for_path
 from app.storage.snapshot import snapshot_database
 
@@ -185,16 +187,34 @@ def export_command(
 
 @app.command()
 def snapshot(
-    target: Annotated[Path, typer.Option("--target", help="快照输出文件路径")],
+    target: Annotated[Path, typer.Option("--target", help="新快照路径，已存在的文件将被保留")],
     config: Annotated[Path, typer.Option("--config")] = Path("config.yaml"),
 ) -> None:
     """Write a consistent SQLite snapshot; safe to run while the service is running."""
     settings = _guard(lambda: AppConfig.load(config))
-    created = _guard(lambda: snapshot_database(settings.database_path, target))
+    try:
+        created = _guard(lambda: snapshot_database(settings.database_path, target))
+    except (OSError, sqlite3.Error):
+        _abort("快照写入失败，请使用全新文件名并检查数据库和磁盘权限")
+        return
     if not created:
         typer.echo(f"数据库尚不存在，未生成快照: {settings.database_path}")
         return
     typer.echo(f"快照: {target}")
+
+
+@app.command("verify-backup")
+def verify_backup_command(
+    archive: Annotated[Path, typer.Argument(help="格式 3 的备份 ZIP 文件")],
+    restore_to: Annotated[
+        Path | None, typer.Option("--restore-to", help="校验成功后还原到尚不存在的新目录")
+    ] = None,
+) -> None:
+    """离线核验清单、附件及 SQLite 快照，可选还原到新目录。"""
+    stats = _guard(lambda: verify_backup(archive, restore_to))
+    typer.echo(f"校验通过。数据库 {stats['databases']} 个，附件 {stats['files']} 个，合计 {stats['bytes']} 字节。")
+    if restore_to is not None:
+        typer.echo("已还原到指定的新目录，运行中的服务与数据路径保持不变。")
 
 
 @app.command()

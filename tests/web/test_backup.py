@@ -54,7 +54,8 @@ def test_backup_page_reports_what_would_be_archived(client, web_service, sample_
     page = client.get("/backup")
     assert page.status_code == 200
     assert "备份与恢复" in page.text
-    assert "不含密钥" in page.text
+    assert "按敏感资料保管" in page.text
+    assert "verify-backup" in page.text
     assert "state.db" in page.text
     assert str(web_service.config.output_dir) in page.text
 

@@ -4,10 +4,8 @@ import datetime as dt
 import hashlib
 import json
 import os
-import sqlite3
 import tempfile
 import zipfile
-from contextlib import closing
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -17,6 +15,15 @@ from starlette.background import BackgroundTask
 from starlette.requests import Request
 
 from app.pipeline.service import ReadingStudioService
+from app.storage.backup import (
+    DB_SUFFIXES,
+    MANIFEST,
+    MAX_ENTRIES,
+    MAX_MANIFEST,
+    READ_BLOCK,
+    README,
+    check_member_name,
+)
 from app.storage.snapshot import snapshot_database
 
 from .dependencies import get_service
@@ -98,10 +105,9 @@ def backup_download(
     background: BackgroundTasks,
     service: Annotated[ReadingStudioService, Depends(get_service)],
 ):
-    """Stream one zip with a consistent database snapshot plus every artifact.
+    """Create individual SQLite snapshots and checksum the included artifacts.
 
-    Secrets are deliberately outside the archive: only state.db, output/ and
-    input/ are included, never .env or .env.web.
+    Source documents and generated material can contain sensitive information.
     """
     del background
     facts = _backup_facts(service)
@@ -131,38 +137,67 @@ def backup_download(
 
 
 def _archive_sources(root: Path):
-    if not root.is_dir() or root.is_symlink():
+    if not root.is_dir() or root.is_symlink() or root.is_junction():
         return
-    for child in sorted(root.rglob("*")):
-        relative = child.relative_to(root)
-        if not child.is_file() or child.is_symlink() or not child.resolve().is_relative_to(root.resolve()):
-            continue
-        if any(part.startswith(".") for part in relative.parts):
-            continue
-        name = child.name.casefold()
-        if name.endswith(("-wal", "-shm", "-journal", ".tmp", ".upload", ".key", ".pem", ".pfx", ".env")):
-            continue
-        if name in {"credentials.json", "secrets.json", "secrets.yaml"} or ".tmp." in name:
-            continue
-        yield child, relative.as_posix()
+    for folder, directories, filenames in os.walk(root, onerror=_scan_failed):
+        current = Path(folder)
+        directories[:] = sorted(
+            d for d in directories
+            if not d.startswith(".") and d.casefold() not in {"logs", "__pycache__", "node_modules"}
+            and not (current / d).is_symlink() and not (current / d).is_junction()
+        )
+        for filename in sorted(filenames):
+            child = current / filename
+            name = filename.casefold()
+            if name.startswith(".") or child.is_symlink() or not child.is_file():
+                continue
+            if not child.resolve().is_relative_to(root.resolve()):
+                continue
+            if name.endswith(("-wal", "-shm", "-journal", ".tmp", ".upload", ".key",
+                              ".pem", ".pfx", ".env", ".log", ".lock")):
+                continue
+            if name in {"credentials.json", "secrets.json", "secrets.yaml", "secrets.yml"}:
+                continue
+            if ".tmp." in name or ".log." in name:
+                continue
+            yield child, child.relative_to(root).as_posix()
+
+
+def _scan_failed(error: OSError) -> None:
+    raise error
 
 
 def _write_archive(facts, archive, temporary, now):
     primary = facts["database"].resolve()
-    databases = []
+    databases, files = [], []
+    used: set[str] = set()
+
+    def add_file(path: Path, arcname: str, records: list):
+        key = check_member_name(arcname)
+        if key in used or len(used) >= MAX_ENTRIES - 2:
+            raise ValueError("存在跨平台重名文件或超过备份文件数上限")
+        used.add(key)
+        checksum = hashlib.sha256()
+        size = 0
+        with path.open("rb") as stream, archive.open(arcname, "w", force_zip64=True) as out:
+            start = os.fstat(stream.fileno())
+            while chunk := stream.read(READ_BLOCK):
+                checksum.update(chunk)
+                out.write(chunk)
+                size += len(chunk)
+            end = os.fstat(stream.fileno())
+        if (size != start.st_size or start.st_mtime_ns != end.st_mtime_ns
+                or size != end.st_size or not os.path.samestat(end, path.stat())):
+            raise ValueError("备份期间文件有改动，请停止写入后重试")
+        records.append({"path": arcname, "bytes": size, "sha256": checksum.hexdigest()})
 
     def add_db(path: Path, arcname: str):
         target = temporary / f"db-{len(databases)}.sqlite3"
         _snapshot_database(path, target)
         if not target.exists():
             raise FileNotFoundError("备份期间数据库不可用，未生成备份包")
-        with closing(sqlite3.connect(target.as_uri() + "?mode=ro", uri=True)) as db:
-            if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-                raise ValueError("数据库快照校验未通过，请检查磁盘和原数据库")
-        with target.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        databases.append({"path": arcname, "bytes": target.stat().st_size, "sha256": digest})
-        archive.write(target, arcname)
+        add_file(target, arcname, databases)
+        target.unlink()
 
     add_db(primary, "state.db")
     for base in ("output", "input"):
@@ -170,19 +205,22 @@ def _write_archive(facts, archive, temporary, now):
             if path.samefile(primary):
                 continue
             name = f"{base}/{relative}"
-            if path.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
+            if path.suffix.casefold() in DB_SUFFIXES:
                 add_db(path, name)
             else:
-                archive.write(path, name)
-    archive.writestr("BACKUP-MANIFEST.json", json.dumps({
-        "format": 2, "created": now.isoformat(), "primary": "state.db",
-        "consistency": "per-database", "databases": databases,
-    }, ensure_ascii=False, indent=2))
-    archive.writestr("BACKUP-README.txt", (
-        "每个数据库分别通过 SQLite 备份和快速校验。各库与附件的快照时间可能不同。\n"
-        "恢复前先停止网页、命令行和所有工作进程，保留原目录副本。解压至空目录，"
-        "按 BACKUP-MANIFEST.json 校验长度、摘要和数据库完整性。\n"
-        "把 state.db 放到目标配置的 database_path，映射 input/、output/ 到对应配置目录。"
-        "不得把旧 WAL 或 SHM 与快照混用。检查记录、原文和分书产物后再启用写入。\n"
-        "本包包含源文件、学习历史及模型产物，请按敏感资料保管。\n"
+                add_file(path, name, files)
+    manifest = json.dumps({
+        "format": 3, "created": now.isoformat(), "primary": "state.db",
+        "consistency": "per-database", "databases": databases, "files": files,
+    }, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(manifest) > MAX_MANIFEST:
+        raise ValueError("备份清单过大，请分开归档历史文件")
+    archive.writestr(MANIFEST, manifest)
+    archive.writestr(README, (
+        "先停止所有写入再备份。每个数据库分别取得一致性快照，附件与各库的时间可能不同。\n"
+        "在可信离线环境执行 python -m app.cli verify-backup 文件.zip --restore-to 新目录。\n"
+        "本命令只在新目录还原核验过的文件，不切换运行中的服务。不要从未知来源恢复。\n"
+        "停止网页和所有工作进程，保留原目录副本。把 state.db 映射至 database_path，"
+        "将 input/、output/ 映射至对应目录。不要混入旧 WAL 或 SHM。核对记录与原文再启用。\n"
+        "本包包含源文件、学习历史及模型产物，请按敏感资料保管。请另行保留配置和运行日志。\n"
     ))
