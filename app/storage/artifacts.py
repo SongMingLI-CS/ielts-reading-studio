@@ -107,7 +107,12 @@ class ArtifactStore:
         if relative.is_absolute():
             raise ValueError("artifact paths must be relative")
         root = self.root.resolve()
-        destination = (root / relative).resolve()
-        if destination != root and root not in destination.parents:
-            raise ValueError("artifact path must stay within the artifact root")
-        return destination
+        candidate = root / relative
+        # On Windows a concurrently created parent can change PATH_NOT_FOUND
+        # to FILE_NOT_FOUND during realpath(), leaving an extended drive prefix.
+        # Resolve the original name once more, never trust or trim the alias.
+        for _ in range(2):
+            destination = candidate.resolve()
+            if destination.is_relative_to(root):
+                return destination
+        raise ValueError("artifact path must stay within the artifact root")

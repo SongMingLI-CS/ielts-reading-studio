@@ -33,3 +33,41 @@ def test_canonical_artifacts_accept_pydantic_models(tmp_path):
 
     assert json.loads(package_path.read_text(encoding="utf-8"))["prohibited_inventions"] == ["invented detail"]
     assert json.loads(stage_path.read_text(encoding="utf-8"))["prohibited_inventions"] == ["invented detail"]
+
+
+def test_gate_rechecks_the_original_name_if_its_parent_appears(tmp_path, monkeypatch):
+    """Simulate a parent created between two OS lookups for a missing file."""
+    from pathlib import Path
+
+    root = tmp_path.resolve()
+    target = root / ".locks" / "first.lock"
+    resolve = Path.resolve
+    seen = []
+
+    def concurrent_resolve(path, *args, **kwargs):
+        if path == target:
+            seen.append(path)
+            if not target.parent.exists():
+                target.parent.mkdir()
+                # A Windows extended drive spelling compares unequal to the
+                # ordinary drive. Model the mismatch on all operating systems.
+                return root.parent / "unverified-alias" / target.name
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", concurrent_resolve)
+    with ArtifactStore(root)._file_gate(".locks/first.lock"):
+        assert target.is_file()
+    assert seen == [target, target]
+
+
+def test_gate_still_rejects_a_destination_outside_the_store(tmp_path):
+    import pytest
+
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    with (
+        pytest.raises(ValueError, match="within the artifact root"),
+        ArtifactStore(root)._file_gate("../outside.lock"),
+    ):
+        raise AssertionError("the lock must not be acquired")
+    assert not (tmp_path / "outside.lock").exists()
