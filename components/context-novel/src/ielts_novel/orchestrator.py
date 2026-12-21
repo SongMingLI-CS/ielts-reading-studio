@@ -5,7 +5,7 @@ import json
 import math
 import re
 import threading
-from datetime import UTC, datetime
+import warnings
 from pathlib import Path
 
 from ielts_novel.config import AppConfig
@@ -35,11 +35,16 @@ from ielts_novel.processors.term_extractor import (
     revert_last_occurrence,
     sentence_spans,
 )
-from ielts_novel.processors.vocabulary_selector import VocabularySelector
+from ielts_novel.processors.vocabulary_selector import (
+    VocabularyPlan,
+    VocabularySelector,
+)
 from ielts_novel.providers.base import ModelProvider
 from ielts_novel.storage.atomic import atomic_write_text
 from ielts_novel.storage.glossary_store import GlossaryStore
 from ielts_novel.storage.progress_store import ProgressStore
+from ielts_novel.storage.usage import read_receipt, reconcile_receipts
+from ielts_novel.storage.usage import write_usage as _write_usage
 
 MINIMUM_DENSITY_PER_500 = 20
 TARGET_DENSITY_PER_500 = 28
@@ -115,18 +120,6 @@ def enforce_run_limits(chapter_ids: list[int], estimated_tokens: int, config: Ap
         raise RunLimitError("超过 MAX_ESTIMATED_TOKENS_PER_RUN Token 上限")
 
 
-def _write_usage(path: Path, records) -> None:
-    current = {"input_tokens": 0, "output_tokens": 0, "requests": [], "updated_at": None}
-    if path.exists():
-        current.update(json.loads(path.read_text(encoding="utf-8")))
-    for record in records:
-        current["input_tokens"] += record.input_tokens
-        current["output_tokens"] += record.output_tokens
-        current["requests"].append(record.model_dump(mode="json"))
-    current["updated_at"] = datetime.now(UTC).isoformat()
-    atomic_write_text(path, json.dumps(current, ensure_ascii=False, indent=2))
-
-
 def _recover_direct(output: Path, prefix: str, source_chunk: Chapter, protected_terms: list[str] | None, *, checker: QualityChecker | None = None, catalog: list[VocabularyItem] | None = None, known_terms: dict[str, InsertedTerm] | None = None):
     checker = checker or QualityChecker()
     lookup = build_lookup(catalog or [])
@@ -139,10 +132,11 @@ def _recover_direct(output: Path, prefix: str, source_chunk: Chapter, protected_
             report = checker.check(source_chunk, converted, protected_terms=protected_terms, lookup=known_terms)
             if not report.passed:
                 continue
-            usage = []
-            if "input_tokens" in wrapper:
-                usage.append(UsageRecord(chapter_id=source_chunk.chapter_id, model=wrapper.get("model", "unknown"), input_tokens=wrapper.get("input_tokens", 0), output_tokens=wrapper.get("output_tokens", 0), retry_count=wrapper.get("retry_count", 0), status="success"))
-            return converted, usage
+            receipt = read_receipt(wrapper, source_chunk.chapter_id)
+            if receipt is None or not receipt.request_id:
+                warnings.warn("Recovered response without verifiable usage.", RuntimeWarning, stacklevel=2)
+                return converted, []
+            return converted, [receipt]
         except (OSError, KeyError, ValueError, json.JSONDecodeError):
             continue
     return None
@@ -441,6 +435,7 @@ def top_up_chapter(
     known_terms: dict[str, InsertedTerm] | None = None,
     rounds: int = 3,
     paragraphs_per_group: int = 6,
+    chapter_key: str | None = None,
 ):
     """Close a chapter-level density gap by re-converting the weakest paragraphs only."""
     usage: list[UsageRecord] = []
@@ -465,6 +460,13 @@ def top_up_chapter(
             return converted, report, usage
         group_chapter = chapter.model_copy(update={"paragraphs": group})
         prefix = f"chapter_{chapter.chapter_id:04d}_topup{round_index}"
+        if chapter_key:
+            payload = {
+                "chapter": chapter_key, "source": group_chapter.model_dump(mode="json"), "deficit": deficit,
+                "new": [item.lemma for item in target], "review": [item.lemma for item in review],
+                "known": {key: item.model_dump(mode="json") for key, item in (known_terms or {}).items()},
+            }
+            prefix += "_" + hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:24]
         try:
             replacement, _group_report, group_usage = convert_chunk_with_fallback(
                 group_chapter,
@@ -555,6 +557,32 @@ def chunk_identity(chunk, catalog, protected_terms, config, *, context=None) -> 
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def _restore_plan(path, fingerprint, chapter_id, catalog, desired, glossary):
+    """Keep a partially processed chapter's original ordered selection on restart."""
+    selector = VocabularySelector(catalog)
+    if path.is_file():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict):
+            raise ValueError("invalid chapter vocabulary plan")
+        if saved.get("fingerprint") == fingerprint:
+            by_lemma = {item.lemma: item for item in catalog}
+            new, review = saved.get("new"), saved.get("review")
+            if not (
+                isinstance(new, list) and isinstance(review, list)
+                and len(new) + len(review) == desired
+                and all(isinstance(k, str) and k in by_lemma for k in new + review)
+                and len(set(new + review)) == desired
+            ):
+                raise ValueError("invalid chapter vocabulary selection")
+            return VocabularyPlan(tuple(by_lemma[k] for k in new), tuple(by_lemma[k] for k in review))
+    plan = selector.select(chapter_id, desired, seen_lemmas=glossary.seen_except(chapter_id))
+    atomic_write_text(path, json.dumps({
+        "fingerprint": fingerprint, "new": [item.lemma for item in plan.new],
+        "review": [item.lemma for item in plan.review],
+    }, ensure_ascii=False, indent=2))
+    return plan
+
+
 def _read_checkpoint(path, fingerprint):
     if not path.is_file():
         return None
@@ -563,7 +591,13 @@ def _read_checkpoint(path, fingerprint):
         if not isinstance(saved, dict) or saved.get("fingerprint") != fingerprint:
             return None
         converted = ConvertedChapter.model_validate(saved["chapter"])
-        usage = [UsageRecord.model_validate(item) for item in saved.get("usage", [])]
+        usage = []
+        for row in saved.get("usage") or []:
+            receipt = read_receipt(row, converted.chapter_id)
+            if receipt is None:
+                warnings.warn("Incomplete checkpoint. Usage is unknown.", RuntimeWarning, stacklevel=2)
+            else:
+                usage.append(receipt)
         return converted, usage
     except (KeyError, TypeError, ValueError):
         return None
@@ -581,8 +615,7 @@ def process_single_chapter(chapter: Chapter, catalog: list[VocabularyItem], prov
         glossary = GlossaryStore(output / "state.sqlite3")
         chinese_chars = len(re.findall(r"[\u3400-\u9fff]", "".join(p.text for p in chapter.paragraphs)))
         desired = max(1, min(len(catalog), math.ceil(chinese_chars * config.density.target_per_500_chars / 500)))
-        seen = {item.lemma for item in glossary.all()}
-        plan = VocabularySelector(catalog).select(chapter.chapter_id, desired, seen_lemmas=seen)
+        reconcile_receipts(output, chapter.chapter_id)
         chunks = split_chapter(chapter, max_paragraphs=4)
         converted_parts = []
         usage = []
@@ -590,6 +623,10 @@ def process_single_chapter(chapter: Chapter, catalog: list[VocabularyItem], prov
         checkpoint_dir = output / "chunk_checkpoints"
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
         chapter_key = chunk_identity(chapter, catalog, protected_terms, config)
+        plan = _restore_plan(
+            checkpoint_dir / f"chapter_{chapter.chapter_id:04d}_plan.json", chapter_key,
+            chapter.chapter_id, catalog, desired, glossary,
+        )
         for chunk_index, chunk in enumerate(chunks, 1):
             targets, reviews = block_candidates(plan, chunk_index - 1)
             fingerprint = chunk_identity(chunk, [], protected_terms, config, context={
@@ -608,20 +645,7 @@ def process_single_chapter(chapter: Chapter, catalog: list[VocabularyItem], prov
                     usage.extend(chunk_usage)
                     known_terms.update(collect_annotations(converted_part))
                     continue
-            prefix = None if len(chunks) == 1 else (
-                f"chapter_{chapter.chapter_id:04d}_chunk_{chunk_index:02d}_{fingerprint[:24]}"
-            )
-            if prefix:
-                recovered = _recover_chunk_from_raw(output, prefix, chunk, protected_terms, checker=QualityChecker(minimum_density=BLOCK_MINIMUM_DENSITY_PER_500, allow_discrete_rounding=True), catalog=catalog, known_terms=known_terms)
-                if recovered:
-                    converted_part, chunk_usage = recovered
-                    converted_parts.extend(converted_part.paragraphs)
-                    usage.extend(chunk_usage)
-                    known_terms.update(collect_annotations(converted_part))
-                    temporary = checkpoint.with_suffix(checkpoint.suffix + ".tmp")
-                    temporary.write_text(json.dumps({"fingerprint": fingerprint, "chapter": converted_part.model_dump(mode="json"), "usage": [item.model_dump(mode="json") for item in chunk_usage]}, ensure_ascii=False, indent=2), encoding="utf-8")
-                    temporary.replace(checkpoint)
-                    continue
+            prefix = f"chapter_{chapter.chapter_id:04d}_chunk_{chunk_index:02d}_{fingerprint[:24]}"
             converted_part, _chunk_report, chunk_usage = convert_chunk_with_fallback(
                 chunk,
                 provider,
@@ -636,9 +660,10 @@ def process_single_chapter(chapter: Chapter, catalog: list[VocabularyItem], prov
             converted_parts.extend(converted_part.paragraphs)
             usage.extend(chunk_usage)
             known_terms.update(collect_annotations(converted_part))
-            temporary = checkpoint.with_suffix(checkpoint.suffix + ".tmp")
-            temporary.write_text(json.dumps({"fingerprint": fingerprint, "chapter": converted_part.model_dump(mode="json"), "usage": [item.model_dump(mode="json") for item in chunk_usage]}, ensure_ascii=False, indent=2), encoding="utf-8")
-            temporary.replace(checkpoint)
+            atomic_write_text(checkpoint, json.dumps({
+                "fingerprint": fingerprint, "chapter": converted_part.model_dump(mode="json"),
+                "usage": [item.model_dump(mode="json") for item in chunk_usage],
+            }, ensure_ascii=False, indent=2))
         converted = ConvertedChapter(chapter_id=chapter.chapter_id, chapter_title=chapter.chapter_title, paragraphs=converted_parts)
         converted = trim_chapter_density(chapter, converted, lookup=known_terms)
         converted, report, top_up_usage = top_up_chapter(
@@ -651,6 +676,7 @@ def process_single_chapter(chapter: Chapter, catalog: list[VocabularyItem], prov
             protected_terms=protected_terms,
             catalog=catalog,
             known_terms=known_terms,
+            chapter_key=chapter_key,
         )
         usage.extend(top_up_usage)
         if not report.passed and report.issues == ["density_too_low"]:

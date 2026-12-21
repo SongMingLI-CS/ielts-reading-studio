@@ -83,6 +83,8 @@ class VocabularyItem(InsertedTerm):
 
 
 class UsageRecord(BaseModel):
+    request_id: str | None = None
+    usage_known: bool | None = None
     chapter_id: int
     model: str
     request_time: datetime = Field(default_factory=lambda: datetime.now(UTC))

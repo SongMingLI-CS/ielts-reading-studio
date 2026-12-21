@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from uuid import uuid4
 
 from ielts_novel.models import (
     Chapter,
@@ -18,6 +19,8 @@ from ielts_novel.processors.term_extractor import (
     repair_chapter_stacking,
 )
 from ielts_novel.providers.base import ModelProvider, ProviderResult
+from ielts_novel.storage.atomic import atomic_write_text
+from ielts_novel.storage.usage import write_usage
 
 
 class ChapterConversionError(RuntimeError):
@@ -85,19 +88,21 @@ class ChapterConverter:
             while raw_path.exists():
                 raw_path = raw_dir / f"{prefix}_attempt_{attempt + 1}_run{version}.json"
                 version += 1
-            raw_path.write_text(json.dumps({
-                "chapter_id": chapter.chapter_id,
-                "model": result.model,
-                "input_tokens": result.input_tokens,
-                "output_tokens": result.output_tokens,
-                "retry_count": result.retry_count,
+            receipt = UsageRecord(
+                request_id=uuid4().hex, chapter_id=chapter.chapter_id, model=result.model,
+                input_tokens=result.input_tokens, output_tokens=result.output_tokens,
+                retry_count=result.retry_count, status="success" if report.passed else "quality_failed",
+                error_type=None if report.passed else ",".join(report.issues),
+                usage_known=result.input_tokens > 0 and result.output_tokens > 0,
+            )
+            atomic_write_text(raw_path, json.dumps({
+                **receipt.model_dump(mode="json"),
                 "elapsed_seconds": result.elapsed_seconds,
-                "status": "success" if report.passed else "quality_failed",
-                "error_type": None if report.passed else ",".join(report.issues),
                 "raw_content": result.raw_content,
                 "quality": report.__dict__,
-            }, ensure_ascii=False, indent=2), encoding="utf-8")
-            usage.append(UsageRecord(chapter_id=chapter.chapter_id, model=result.model, input_tokens=result.input_tokens, output_tokens=result.output_tokens, retry_count=result.retry_count, status="success" if report.passed else "quality_failed", error_type=None if report.passed else ",".join(report.issues)))
+            }, ensure_ascii=False, indent=2))
+            write_usage(self.output_dir / "reports" / "usage.json", [receipt])
+            usage.append(receipt)
             if report.passed:
                 return result.chapter, report, usage
         failed_dir = self.output_dir / "failed"

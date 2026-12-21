@@ -35,6 +35,20 @@ class GlossaryStore:
             self.connection.execute("CREATE INDEX IF NOT EXISTS terms_by_lemma ON chapter_terms(lemma)")
             self.connection.commit()
 
+    def seen_except(self, chapter_id: int) -> set[str]:
+        """Omit this chapter's own contributions, retaining older aggregate history."""
+        rows = self.connection.execute(
+            """SELECT g.lemma FROM glossary g
+               WHERE NOT EXISTS (SELECT 1 FROM chapter_terms t
+                                 WHERE t.chapter_id = ? AND t.lemma = g.lemma)
+                  OR EXISTS (SELECT 1 FROM chapter_terms t
+                             WHERE t.chapter_id <> ? AND t.lemma = g.lemma)
+                  OR EXISTS (SELECT 1 FROM glossary_baseline b
+                             WHERE b.lemma = g.lemma AND b.payload IS NOT NULL)""",
+            (chapter_id, chapter_id),
+        )
+        return {row[0] for row in rows}
+
     def record_chapter(self, chapter_id: int, items: list[VocabularyItem]) -> None:
         """Replace one chapter's contributions in a single transaction.
 
