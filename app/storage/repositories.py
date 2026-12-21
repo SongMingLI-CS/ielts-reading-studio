@@ -996,6 +996,7 @@ class Repository:
             "score": score,
             "total": total,
             "payload": _payload(payload),
+            "updated_at": dt.datetime.now(dt.UTC),
         }
         statement = sqlite_insert(practice_attempts).values(**values)
         statement = statement.on_conflict_do_update(
@@ -1005,7 +1006,7 @@ class Repository:
                 "score": score,
                 "total": total,
                 "payload": _payload(payload),
-                "updated_at": func.now(),
+                "updated_at": statement.excluded.updated_at,
             },
         )
         with checked_write(self.database) as connection:
@@ -1034,6 +1035,9 @@ class Repository:
                         _check_review(connection, unit_id, version)
                     values["payload"]["package_version"] = version
                 if values is not None:
+                    # SQLite CURRENT_TIMESTAMP only records seconds. Timestamp the actual
+                    # saved revision while holding the writer reservation.
+                    values["updated_at"] = dt.datetime.now(dt.UTC)
                     if current is None:
                         values["payload"] = _payload(values["payload"])
                         connection.execute(insert(practice_attempts).values(
@@ -1043,7 +1047,7 @@ class Repository:
                         values["payload"] = _payload(values["payload"])
                         connection.execute(update(practice_attempts).where(
                             practice_attempts.c.id == attempt_id
-                        ).values(**values, updated_at=func.now()))
+                        ).values(**values))
                 saved = connection.execute(select(practice_attempts).where(
                     practice_attempts.c.id == attempt_id
                 )).mappings().one()
@@ -1061,7 +1065,11 @@ class Repository:
         return _practice_attempt(row) if row is not None else None
 
     def list_practice_attempts(self, unit_id: str | None = None) -> list[dict[str, Any]]:
-        statement = select(practice_attempts).order_by(practice_attempts.c.updated_at.desc())
+        statement = select(practice_attempts).order_by(
+            practice_attempts.c.updated_at.desc(),
+            practice_attempts.c.created_at.desc(),
+            practice_attempts.c.id.desc(),
+        )
         if unit_id is not None:
             statement = statement.where(practice_attempts.c.unit_id == unit_id)
         with self.database.engine.connect() as connection:
