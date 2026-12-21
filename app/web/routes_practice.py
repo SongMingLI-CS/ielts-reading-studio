@@ -5,6 +5,7 @@ import io
 import re
 import time
 from datetime import UTC, datetime
+from itertools import batched
 from math import ceil
 from typing import Annotated, Any
 from urllib.parse import quote
@@ -27,7 +28,12 @@ from app.models import (
     UnitStatus,
 )
 from app.pipeline.service import ReadingStudioService
-from app.storage.repositories import PackageUnavailable, package_digest, review_blocks
+from app.storage.repositories import (
+    PACKAGE_READ_BATCH_SIZE,
+    PackageUnavailable,
+    package_digest,
+    review_blocks,
+)
 from app.vocabulary import due_rows, study_rows, tracked_rows
 
 from .dependencies import get_service
@@ -793,39 +799,42 @@ def _scored_attempts(
     rows: list[dict[str, Any]] = []
     if attempts is None:
         attempts = service.repository.list_practice_attempts()
-    for attempt in attempts:
-        if attempt["status"] != status:
-            continue
-        unit_id = attempt["unit_id"]
-        if unit_id not in units:
-            units[unit_id] = service.repository.get_unit(unit_id)
-        unit = units[unit_id]
-        if unit is None or unit.status != UnitStatus.COMPLETED:
-            continue
-        key = unit_id, attempt["payload"].get("package_version", "")
-        if key not in packages:
-            try:
-                packages[key] = _attempt_package(service, unit_id, attempt)
-            except (FileNotFoundError, ValueError, HTTPException):
-                packages[key] = None
-        package = packages[key]
-        if package is None:
-            continue
-        results, recomputed = _attempt_results(package, attempt)
-        correct, total = _attempt_totals(attempt, recomputed, len(results))
-        rows.append(
-            {
-                "attempt": attempt,
-                "unit": unit,
-                "package": package,
-                "results": results,
-                "correct": correct,
-                "total": total,
-                "accuracy": round(correct / total * 100) if total else 0,
-                "elapsed": attempt["payload"].get("elapsed_seconds") or 0,
-                "submitted_at": attempt["updated_at"],
-            }
-        )
+    matching = (row for row in attempts if row["status"] == status)
+    for batch in batched(matching, PACKAGE_READ_BATCH_SIZE):
+        keys = {(row["unit_id"], row["payload"].get("package_version", "")) for row in batch}
+        missing = [key for key in keys if key not in packages]
+        with service.repository.package_reads(missing, with_units=True):
+            for attempt in batch:
+                unit_id = attempt["unit_id"]
+                if unit_id not in units:
+                    units[unit_id] = service.repository.get_unit(unit_id)
+                unit = units[unit_id]
+                if unit is None or unit.status != UnitStatus.COMPLETED:
+                    continue
+                key = unit_id, attempt["payload"].get("package_version", "")
+                if key not in packages:
+                    try:
+                        packages[key] = _attempt_package(service, unit_id, attempt)
+                    except (FileNotFoundError, ValueError, HTTPException):
+                        packages[key] = None
+                package = packages[key]
+                if package is None:
+                    continue
+                results, recomputed = _attempt_results(package, attempt)
+                correct, total = _attempt_totals(attempt, recomputed, len(results))
+                rows.append(
+                    {
+                        "attempt": attempt,
+                        "unit": unit,
+                        "package": package,
+                        "results": results,
+                        "correct": correct,
+                        "total": total,
+                        "accuracy": round(correct / total * 100) if total else 0,
+                        "elapsed": attempt["payload"].get("elapsed_seconds") or 0,
+                        "submitted_at": attempt["updated_at"],
+                    }
+                )
     return rows
 
 

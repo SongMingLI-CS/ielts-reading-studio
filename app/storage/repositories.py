@@ -4,6 +4,8 @@ import datetime as dt
 import hashlib
 import json
 from collections.abc import Iterable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -140,11 +142,79 @@ class CapacityExceeded(RuntimeError):
     pass
 
 
+# Bound the amount of package text and the number of SQLite variables per read.
+PACKAGE_READ_BATCH_SIZE = 96
+
+
+@dataclass(frozen=True)
+class _PackageReads:
+    units: dict[str, GenerationUnit | None]
+    samples: dict[str, dict[str, Any] | None]
+    versions: dict[tuple[str, str], str | None]
+
+
 class Repository:
     """Transactional access to resumable corpus and generation state."""
 
     def __init__(self, database: Database):
         self.database = database
+        self._package_reads: ContextVar[_PackageReads | None] = ContextVar("package_reads", default=None)
+
+    @contextmanager
+    def package_reads(self, keys: Sequence[tuple[str, str]], *, with_units: bool = False):
+        """Prefetch one read-only batch. An empty version means the current edition.
+
+        Existing loaders keep checking quality, ownership, hashes and missing files.
+        Lookup misses are local to this context, never shared between requests.
+        """
+        if len(keys) > PACKAGE_READ_BATCH_SIZE:
+            raise ValueError("package read batch too large")
+        if not keys:
+            yield
+            return
+        units: dict[str, GenerationUnit | None] = {}
+        samples: dict[str, dict[str, Any] | None] = {}
+        versions: dict[tuple[str, str], str | None] = {}
+        with self.database.engine.connect() as connection:
+            if with_units:
+                units = dict.fromkeys(uid for uid, _ in keys)
+                rows = connection.execute(select(generation_units.c.id, generation_units.c.payload)
+                                          .where(generation_units.c.id.in_(units))).mappings()
+                units.update((row["id"], _model(row, GenerationUnit)) for row in rows)
+            for uid, version in keys:
+                if with_units and (units[uid] is None or units[uid].status != UnitStatus.COMPLETED):
+                    continue
+                if version:
+                    versions[uid, version] = None
+                else:
+                    samples[uid] = None
+            if samples:
+                rows = connection.execute(select(review_samples)
+                                          .where(review_samples.c.unit_id.in_(samples))).mappings()
+                for row in rows:
+                    uid = row["unit_id"]
+                    samples[uid] = dict(row)
+                    try:
+                        active = json.loads(row["payload"]).get("active_revision")
+                    except (AttributeError, TypeError, ValueError):
+                        # The regular loader handles invalid review metadata per unit.
+                        continue
+                    if isinstance(active, str) and active:
+                        versions[uid, active] = None
+            if versions:
+                # Digest is the primary key. Check the pair before making a row available.
+                rows = connection.execute(select(practice_versions).where(
+                    practice_versions.c.digest.in_({digest for _, digest in versions})
+                )).mappings()
+                for row in rows:
+                    key = row["unit_id"], row["digest"]
+                    if key in versions:
+                        versions[key] = row["package"]
+        token = self._package_reads.set(_PackageReads(units, samples, versions))
+        try:
+            yield
+        finally:
+            self._package_reads.reset(token)
 
     def add_writing_evaluation(self, record: WritingEvaluationRecord) -> None:
         """Persist one complete writing request/result audit record atomically."""
@@ -313,6 +383,10 @@ class Repository:
             return [dict(row) for row in connection.execute(statement).mappings()]
 
     def get_review_sample(self, unit_id: str) -> dict[str, Any] | None:
+        reads = self._package_reads.get()
+        if reads is not None and unit_id in reads.samples:
+            row = reads.samples[unit_id]
+            return dict(row) if row is not None else None
         with self.database.engine.connect() as connection:
             row = connection.execute(
                 select(review_samples).where(review_samples.c.unit_id == unit_id)
@@ -430,10 +504,14 @@ class Repository:
             ).order_by(review_decisions.c.id)).mappings()]
 
     def practice_snapshot(self, unit_id: str, version: str) -> str:
-        with self.database.engine.connect() as connection:
-            encoded = connection.scalar(select(practice_versions.c.package).where(
-                practice_versions.c.digest == version, practice_versions.c.unit_id == unit_id
-            ))
+        reads = self._package_reads.get()
+        if reads is not None and (unit_id, version) in reads.versions:
+            encoded = reads.versions[unit_id, version]
+        else:
+            with self.database.engine.connect() as connection:
+                encoded = connection.scalar(select(practice_versions.c.package).where(
+                    practice_versions.c.digest == version, practice_versions.c.unit_id == unit_id
+                ))
         if not encoded or hashlib.sha256(encoded.encode("utf-8")).hexdigest() != version:
             raise PackageUnavailable("原题包快照缺失或损坏，请从已验证的备份恢复")
         return encoded
@@ -806,6 +884,9 @@ class Repository:
         return result.rowcount
 
     def get_unit(self, unit_id: str) -> GenerationUnit | None:
+        reads = self._package_reads.get()
+        if reads is not None and unit_id in reads.units:
+            return reads.units[unit_id]
         with self.database.engine.connect() as connection:
             row = connection.execute(select(generation_units).where(generation_units.c.id == unit_id)).mappings().one_or_none()
         return _model(row, GenerationUnit) if row is not None else None

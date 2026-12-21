@@ -4,9 +4,23 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+from itertools import batched
 from typing import Any
 
 from app.models import Corpus, GenerationUnit
+from app.storage.repositories import PACKAGE_READ_BATCH_SIZE
+
+
+def _vocabulary_packages(service, library):
+    for batch in batched(library, PACKAGE_READ_BATCH_SIZE):
+        loaded = []
+        with service.repository.package_reads([(unit.id, "") for _, unit in batch]):
+            for _, unit in batch:
+                try:
+                    loaded.append((unit, service.load_package(unit.id)))
+                except (FileNotFoundError, ValueError):
+                    continue
+        yield from loaded
 
 
 def collect_vocabulary(
@@ -24,11 +38,7 @@ def collect_vocabulary(
     merged: dict[str, dict[str, Any]] = {}
     if library is None:
         library = service.repository.completed_library()
-    for _, unit in library:
-        try:
-            package = service.load_package(unit.id)
-        except (FileNotFoundError, ValueError):
-            continue
+    for unit, package in _vocabulary_packages(service, library):
         for entry in package.passage.vocabulary:
             key = entry.word.strip().casefold()
             if not key:
