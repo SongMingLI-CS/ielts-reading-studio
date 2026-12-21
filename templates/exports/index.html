@@ -85,7 +85,7 @@
   </section>
 
   <section class="config-block">
-    <header class="config-head"><div><h2>第 3 步 · 生成</h2><p>点一下就写文件，输出位置固定，随时可以重复导出。</p></div></header>
+    <header class="config-head"><div><h2>第 3 步 · 生成</h2><p>每次导出保存为独立批次，保留之前的文件。</p></div></header>
     <div class="export-actions">
       <label class="export-size">练习册大小（每卷篇数）
         <input type="number" name="workbook_size" min="20" max="50" value="20">
@@ -122,7 +122,7 @@
   {% else %}
   <p class="inline-note plain">还没有导出过任何文件。上面选好篇目和格式，点「生成导出」，文件就会出现在这里。</p>
   {% endif %}
-  <p class="inline-note plain">文件保存在服务器 <code>{{ exports_dir }}</code>。导出只是复制，不会改动数据库里的题目；要删掉旧导出，用 SSH 删除对应批次目录即可。</p>
+  <p class="inline-note plain">文件保存在服务器 <code>{{ exports_dir }}</code>。页面仅列出有交付清单的批次。旧文件仍保留在原目录。若没有清单或文件已变化，请重新导出。</p>
 </section>
 
 <section class="config-block">

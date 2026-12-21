@@ -837,16 +837,9 @@ class ReadingStudioService:
             for unit in self.repository.list_job_units(job_id)
             if unit.status == UnitStatus.COMPLETED
         ]
-        destination = self.config.output_dir / "exports" / job_id
-        paths: list[Path] = []
-        for package in packages:
-            paths.extend(self.exporter.export_package(package, destination, formats - {"docx"}))
-        if "docx" in formats:
-            if len(packages) == 1:
-                paths.extend(self.exporter.export_package(packages[0], destination, {"docx"}))
-            elif packages:
-                paths.extend(self.exporter.export_workbooks(packages, destination, workbook_size))
-        return paths
+        return self.exporter.export_batch(
+            packages, self.config.output_dir, formats, workbook_size, job_id=job_id
+        )
 
 
 def _counts(values) -> dict[str, int]:

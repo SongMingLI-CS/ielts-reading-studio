@@ -1,18 +1,17 @@
 from __future__ import annotations
 
 import datetime as dt
-import os
 import tempfile
 import zipfile
 from pathlib import Path
 from typing import Annotated, Any
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Form, HTTPException
 from fastapi.responses import FileResponse, RedirectResponse
-from starlette.background import BackgroundTask
 from starlette.requests import Request
 
+from app.exporters.delivery import copy_verified, read_delivery
+from app.exporters.delivery import linked as _linked
 from app.models import UnitStatus
 from app.pipeline.service import ReadingStudioService
 
@@ -51,15 +50,6 @@ def _exports_root(service: ReadingStudioService) -> Path:
     return service.config.output_dir / "exports"
 
 
-def _relative_export_path(service: ReadingStudioService, path: Path) -> str:
-    """Relative path for URLs: Windows separators must not reach the browser."""
-    return path.relative_to(_exports_root(service)).as_posix()
-
-
-def _linked(path: Path) -> bool:
-    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
-
-
 def _resolve_export(service: ReadingStudioService, relative: str) -> Path:
     """Accept only ordinary files below the export root, with no link components."""
     root = _exports_root(service)
@@ -84,50 +74,42 @@ def _resolve_export(service: ReadingStudioService, relative: str) -> Path:
         raise missing from None
 
 
-def _batch_files(service: ReadingStudioService, directory: Path) -> list[Path]:
-    files: list[Path] = []
-    for folder, dirs, names in os.walk(directory, followlinks=False):
-        dirs[:] = [name for name in dirs if not _linked(Path(folder) / name)]
-        for name in names:
-            path = Path(folder) / name
-            try:
-                _resolve_export(service, _relative_export_path(service, path))
-            except HTTPException:
-                continue
-            files.append(path)
-    return sorted(files)
+def _receipt(service: ReadingStudioService, batch: str) -> dict[str, dict]:
+    if (not batch or batch.startswith(".") or Path(batch).name != batch
+            or any(ch in batch for ch in "/\\\\:") or batch.endswith((" ", "."))):
+        raise HTTPException(status_code=404, detail="Export batch not found")
+    try:
+        return read_delivery(_exports_root(service) / batch)
+    except (OSError, TypeError, ValueError, RuntimeError):
+        raise HTTPException(status_code=404, detail="Export batch not found") from None
 
 
 def _export_batches(service: ReadingStudioService) -> list[dict[str, Any]]:
     root = _exports_root(service)
     if _linked(root) or not root.is_dir():
         return []
-    batches: list[dict[str, Any]] = []
-    for directory in sorted(root.iterdir(), reverse=True):
-        if _linked(directory) or not directory.is_dir():
-            continue
-        files = _batch_files(service, directory)
-        if not files:
-            continue
-        batches.append(
-            {
+    batches = []
+    for directory in root.iterdir():
+        try:
+            entries = _receipt(service, directory.name)
+            files = []
+            for name, row in entries.items():
+                relative = f"{directory.name}/{name}"
+                path = _resolve_export(service, relative)
+                if path.stat().st_size != row["bytes"]:
+                    raise ValueError("交付文件大小不符")
+                files.append({"name": path.name, "relative": relative,
+                              "suffix": path.suffix.lstrip(".").upper(),
+                              "kb": max(1, round(row["bytes"] / 1024))})
+            batches.append({
                 "name": directory.name,
-                "created": dt.datetime.fromtimestamp(
-                    directory.stat().st_mtime, tz=dt.UTC
-                ),
-                "files": [
-                    {
-                        "name": path.name,
-                        "relative": _relative_export_path(service, path),
-                        "suffix": path.suffix.lstrip(".").upper() or "?",
-                        "kb": max(1, round(path.stat().st_size / 1024)),
-                    }
-                    for path in files
-                ],
-                "total_kb": round(sum(path.stat().st_size for path in files) / 1024),
-            }
-        )
-    return batches
+                "created": dt.datetime.fromtimestamp(directory.stat().st_mtime, tz=dt.UTC),
+                "files": files,
+                "total_kb": round(sum(row["bytes"] for row in entries.values()) / 1024),
+            })
+        except (HTTPException, OSError, ValueError):
+            continue
+    return sorted(batches, key=lambda item: item["created"], reverse=True)
 
 
 def _completed_rows(service: ReadingStudioService) -> list[dict[str, Any]]:
@@ -196,6 +178,7 @@ def create_exports(
     service: Annotated[ReadingStudioService, Depends(get_service)],
     workbook_size: Annotated[int, Form(ge=20, le=50)] = 20,
 ):
+    unit_ids = list(dict.fromkeys(unit_ids))
     units = [service.repository.get_unit(unit_id) for unit_id in unit_ids]
     if any(unit is None or unit.status != UnitStatus.COMPLETED for unit in units):
         raise HTTPException(
@@ -209,21 +192,55 @@ def create_exports(
         raise HTTPException(
             status_code=409, detail="Only validated packages can be exported"
         )
-    batch = f"manual-{uuid4().hex[:8]}"
-    destination = _exports_root(service) / batch
-    if format_name == "docx" and len(packages) > 1:
-        paths = service.exporter.export_workbooks(packages, destination, workbook_size)
-    elif format_name in {"json", "html", "docx"}:
-        paths = [
-            path
-            for package in packages
-            for path in service.exporter.export_package(
-                package, destination, {format_name}
-            )
-        ]
-    else:
+    if format_name not in {"json", "html", "docx"}:
         raise HTTPException(status_code=422, detail="Unsupported export format")
+    try:
+        paths = service.exporter.export_batch(
+            packages, service.config.output_dir, {format_name}, workbook_size
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="导出内容或目录不可用，请核对后重试") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="导出未完成，请检查存储后重试") from exc
+    batch = paths[0].parent.name
     return RedirectResponse(f"/exports?created={batch}:{len(paths)}", status_code=303)
+
+
+class _TemporaryDownload(FileResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            Path(self.path).unlink(missing_ok=True)
+
+
+def _verified_download(service, batch, entries, single=None):
+    name = Path(single).name if single else f"{batch}.zip"
+    snapshot = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="ielts-export-", suffix=Path(name).suffix,
+                                         delete=False) as output:
+            snapshot = Path(output.name)
+            if single:
+                path = _resolve_export(service, f"{batch}/{single}")
+                copy_verified(path, entries[single], output)
+            else:
+                with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+                    for relative, entry in entries.items():
+                        member = f"{batch}/{relative}"
+                        path = _resolve_export(service, member)
+                        with archive.open(member, "w", force_zip64=True) as target:
+                            copy_verified(path, entry, target)
+        response = _TemporaryDownload(snapshot, filename=name, media_type=_media_type(Path(name)))
+        snapshot = None  # The response now owns cleanup, including client disconnects.
+        return response
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="交付文件已变化，请重新导出") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="暂时无法读取交付文件") from exc
+    finally:
+        if snapshot is not None:
+            snapshot.unlink(missing_ok=True)
 
 
 @router.get("/exports/file/{relative:path}")
@@ -231,8 +248,11 @@ def download_export(
     relative: str,
     service: Annotated[ReadingStudioService, Depends(get_service)],
 ):
-    path = _resolve_export(service, relative)
-    return FileResponse(path, filename=path.name, media_type=_media_type(path))
+    batch, _, name = relative.partition("/")
+    entries = _receipt(service, batch)
+    if name not in entries:
+        raise HTTPException(status_code=404, detail="Export not found")
+    return _verified_download(service, batch, entries, single=name)
 
 
 @router.get("/exports/bundle/{batch}")
@@ -240,34 +260,7 @@ def download_export_batch(
     batch: str,
     service: Annotated[ReadingStudioService, Depends(get_service)],
 ):
-    root = _exports_root(service)
-    directory = root / batch
-    if (
-        not batch or Path(batch).name != batch or batch in {".", ".."} or ":" in batch
-        or _linked(root) or _linked(directory) or not directory.is_dir()
-        or directory.resolve().parent != root.resolve()
-    ):
-        raise HTTPException(status_code=404, detail="Export batch not found")
-    files = _batch_files(service, directory)
-    if not files:
-        raise HTTPException(status_code=404, detail="Export batch is empty")
-    handle, name = tempfile.mkstemp(prefix="ielts-export-", suffix=".zip")
-    os.close(handle)
-    archive_path = Path(name)
-    try:
-        with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
-            for path in files:
-                relative = _relative_export_path(service, path)
-                archive.write(_resolve_export(service, relative), relative)
-    except Exception:
-        archive_path.unlink(missing_ok=True)
-        raise
-    return FileResponse(
-        archive_path,
-        media_type="application/zip",
-        filename=f"{directory.name}.zip",
-        background=BackgroundTask(archive_path.unlink, missing_ok=True),
-    )
+    return _verified_download(service, batch, _receipt(service, batch))
 
 
 def _media_type(path: Path) -> str:

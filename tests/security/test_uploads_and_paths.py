@@ -76,6 +76,8 @@ def test_export_download_refuses_traversal_and_absolute_paths(client, web_servic
     exports = web_service.config.output_dir / "exports" / "manual-test"
     exports.mkdir(parents=True, exist_ok=True)
     (exports / "ok.json").write_text("{}", encoding="utf-8")
+    from app.exporters.delivery import register
+    register(exports, [exports / "ok.json"])
 
     assert client.get("/exports/file/manual-test/ok.json").status_code == 200
     for attempt in (
@@ -139,6 +141,8 @@ def test_export_bundle_name_cannot_escape_the_exports_root(client, web_service):
     exports = web_service.config.output_dir / "exports" / "manual-test"
     exports.mkdir(parents=True, exist_ok=True)
     (exports / "one.json").write_text("{}", encoding="utf-8")
+    from app.exporters.delivery import register
+    register(exports, [exports / "one.json"])
 
     assert client.get("/exports/bundle/manual-test").status_code == 200
     for attempt in ("..%2F..%2F", "%2e%2e%2f%2e%2e%2f", "..%2Foutput", "%2Fetc%2Fpasswd"):

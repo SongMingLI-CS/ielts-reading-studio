@@ -47,6 +47,13 @@ def test_import_sample_approve_batch_export_round_trip(tmp_path, monkeypatch):
 
     paths = studio.export_job(job["id"], formats={"json", "html", "docx"})
     assert {path.suffix for path in paths} == {".json", ".html", ".docx"}
+    from app.exporters.delivery import read_delivery
+
+    registered = read_delivery(paths[0].parent)
+    assert set(registered) == {path.name for path in paths}
+    repeated = studio.export_job(job["id"], formats={"json"})
+    assert repeated[0].parent != paths[0].parent
+    assert all(path.exists() for path in paths)
     assert len(provider.requests) >= 4
     monkeypatch.setattr(socket, "socket", original_socket)
 

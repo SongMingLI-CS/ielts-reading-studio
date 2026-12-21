@@ -114,9 +114,9 @@ def test_only_download_files_in_their_export_tree(web_service):
 
     sibling = web_service.config.output_dir / "exports-old"
     sibling.mkdir(parents=True)
-    (sibling / "note.txt").write_text("fixture", encoding="utf-8")
+    (sibling / "note.json").write_text("fixture", encoding="utf-8")
     with pytest.raises(HTTPException) as response:
-        _resolve_export(web_service, "../exports-old/note.txt")
+        _resolve_export(web_service, "../exports-old/note.json")
     assert response.value.status_code == 404
 
 
@@ -125,14 +125,17 @@ def test_bundle_preserves_nested_paths_and_omits_links(client, web_service, monk
     import zipfile
     from pathlib import Path
 
+    from app.exporters.delivery import register
+
     directory = web_service.config.output_dir / "exports" / "batch"
     for section in ("first", "second", "linked"):
         (directory / section).mkdir(parents=True)
-        (directory / section / "note.txt").write_text("fixture", encoding="utf-8")
+        (directory / section / "note.json").write_text("{}", encoding="utf-8")
+    register(directory, [directory / section / "note.json" for section in ("first", "second")])
     normal = Path.is_symlink
     monkeypatch.setattr(Path, "is_symlink", lambda path: path.name == "linked" or normal(path))
-    assert client.get("/exports/file/batch/linked/note.txt").status_code == 404
+    assert client.get("/exports/file/batch/linked/note.json").status_code == 404
     res = client.get("/exports/bundle/batch")
     assert res.status_code == 200
     with zipfile.ZipFile(io.BytesIO(res.content)) as archive:
-        assert sorted(archive.namelist()) == ["batch/first/note.txt", "batch/second/note.txt"]
+        assert sorted(archive.namelist()) == ["batch/first/note.json", "batch/second/note.json"]
